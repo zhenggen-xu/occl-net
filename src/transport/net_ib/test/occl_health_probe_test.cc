@@ -50,6 +50,7 @@ struct ibv_qp fakeReqQp2 = {};
 struct ibv_qp fakeRespQp = {};
 struct ibv_mr fakeMr = {};
 int64_t healthParamEnable = 1;
+int64_t healthParamDeadlineMs = -1;  // -1: the module default
 
 int FakePostSend(struct ibv_qp* qp, struct ibv_send_wr* wr, struct ibv_send_wr** badWr) {
   (void)qp;
@@ -83,6 +84,9 @@ int64_t LoadHealthParameterForTest(char const* name, int64_t defaultValue, int64
   (void)cache;
   *noCache = 1;
   if (std::strcmp(name, "OCCL_NET_IB_RESILIENCY_HEALTH_PROBE") == 0) return healthParamEnable;
+  if (std::strcmp(name, "OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_DEADLINE_MS") == 0 && healthParamDeadlineMs >= 0) {
+    return healthParamDeadlineMs;
+  }
   return defaultValue;
 }
 
@@ -210,6 +214,7 @@ struct HealthPollTest : public ::testing::Test {
   void SetUp() override {
     fakes = HealthFakes{};
     healthParamEnable = 1;
+    healthParamDeadlineMs = -1;
     memset(&health, 0, sizeof(health));
     memset(buf, 0, sizeof(buf));
     memset(buf2, 0, sizeof(buf2));
@@ -584,6 +589,62 @@ TEST_F(HealthPollTest, RebuildsResponderAfterLocalFlapForFailingPeer) {
   now += OCCL_IB_HEALTH_RESPONDER_REBUILD_BACKOFF_NS;
   CompleteProbe(IBV_WC_SUCCESS);
   EXPECT_EQ(health.devs[0].respRebuilds, 3);
+}
+
+/** @brief Verifies that a probe past its deadline counts as failed once, then once per interval, without a rebuild. */
+TEST_F(HealthPollTest, DeadlineMissesCountEveryInterval) {
+  Step();
+  CompleteProbe(IBV_WC_SUCCESS);  // armed; the next probe is outstanding
+  const uint64_t posted = health.devs[0].probePostNs;
+  const uint64_t deadline = 250 * 1000000ULL;
+  now = posted + deadline - 1;
+  EXPECT_FALSE(occlIbHealthPollDev(&health, 0, now, blocked));
+  EXPECT_EQ(health.devs[0].consecutiveFailures, 0);
+  now = posted + deadline;
+  EXPECT_FALSE(occlIbHealthPollDev(&health, 0, now, blocked));
+  EXPECT_EQ(health.devs[0].consecutiveFailures, 1);
+  EXPECT_TRUE(health.devs[0].probeOutstanding);
+  EXPECT_FALSE(health.devs[0].reqQpBroken);
+  now = posted + deadline + occlIbHealthIntervalNs();
+  EXPECT_FALSE(occlIbHealthPollDev(&health, 0, now, blocked));
+  EXPECT_EQ(health.devs[0].consecutiveFailures, 2);
+  now += occlIbHealthIntervalNs();
+  EXPECT_TRUE(occlIbHealthPollDev(&health, 0, now, blocked));
+  EXPECT_TRUE(occlIbHealthIsDown(&health.devs[0]));
+  EXPECT_EQ(fakes.modifyOnceCalls, 0) << "Deadline misses must not rebuild the requester";
+
+  // The transport error that eventually follows is not counted again; it rebuilds the requester.
+  QueueFor(0, IBV_WC_RETRY_EXC_ERR);
+  now += 1;
+  occlIbHealthPollDev(&health, 0, now, blocked);
+  EXPECT_EQ(health.devs[0].consecutiveFailures, 3);
+  EXPECT_EQ(fakes.stages, "RITS");
+}
+
+/** @brief Verifies that a late success (e.g. after one retransmission) resets the failure streak. */
+TEST_F(HealthPollTest, LateSuccessResetsFailureStreak) {
+  Step();
+  CompleteProbe(IBV_WC_SUCCESS);
+  now = health.devs[0].probePostNs + 250 * 1000000ULL + occlIbHealthIntervalNs();
+  occlIbHealthPollDev(&health, 0, now, blocked);
+  EXPECT_EQ(health.devs[0].consecutiveFailures, 2);
+  QueueFor(0, IBV_WC_SUCCESS);
+  now += 1;
+  EXPECT_FALSE(occlIbHealthPollDev(&health, 0, now, blocked));
+  EXPECT_EQ(health.devs[0].consecutiveFailures, 0);
+  EXPECT_EQ(health.devs[0].probeMisses, 0);
+  EXPECT_FALSE(occlIbHealthIsDown(&health.devs[0]));
+}
+
+/** @brief Verifies that a zero deadline leaves failure detection to the probe QP's transport errors. */
+TEST_F(HealthPollTest, ZeroDeadlineCountsOnlyTransportErrors) {
+  healthParamDeadlineMs = 0;
+  Step();
+  CompleteProbe(IBV_WC_SUCCESS);
+  now += 5 * kSecondNs;
+  EXPECT_FALSE(occlIbHealthPollDev(&health, 0, now, blocked));
+  EXPECT_EQ(health.devs[0].consecutiveFailures, 0);
+  EXPECT_TRUE(health.devs[0].probeOutstanding);
 }
 
 /** @brief Verifies that a post error counts as a failed probe. */

@@ -23,7 +23,11 @@
 // OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_INTERVAL_MS. A device is declared DOWN
 // after OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_FAILURES consecutive failed probes
 // (or immediately on a local IBV_EVENT_PORT_ERR) and UP again after the same
-// number of consecutive successes. The proxy thread applies DOWN transitions:
+// number of consecutive successes. A probe that has not completed
+// OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_DEADLINE_MS after it was posted counts as
+// failed, and again every interval while it stays outstanding, so detection
+// does not wait for the transport retries of the probe QP. The proxy thread
+// applies DOWN transitions:
 // it marks the device failed and moves its data QPs to the error state, so the
 // in-flight requests are flushed into the existing failover/replay path. QP
 // rejoin (fail-back) waits until the device is UP again.
@@ -129,6 +133,8 @@ struct occlIbHealthDev {
   uint32_t outstandingPsn;
   uint64_t probeWrId;
   uint64_t probePostNs;
+  // Misses already counted for the outstanding probe (deadline exceeded, once per interval).
+  int probeMisses;
   uint64_t lastProbeNs;
   int consecutiveFailures;
   int consecutiveSuccesses;
