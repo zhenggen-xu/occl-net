@@ -79,6 +79,8 @@ struct alignas(64) ibReadyStateSnapshot {
 static_assert(alignof(struct ibReadyStateSnapshot) == 64, "ibReadyStateSnapshot must be 64-byte aligned");
 static_assert((sizeof(struct ibReadyStateSnapshot) % 64) == 0, "ibReadyStateSnapshot size must be a 64-byte multiple");
 
+struct occlIbHealth;
+
 struct alignas(128) ncclIbResiliency {
   // Back pointer to the base communicator.
   struct ncclIbNetCommBase* baseComm;
@@ -130,6 +132,9 @@ struct alignas(128) ncclIbResiliency {
   bool peerReadyReadLogged;
   int nextPeerReadyQpIndex;
   uint64_t lastPeerReadyReadNs;
+
+  // Health probing (occl_health_probe.h); NULL when disabled for this context.
+  struct occlIbHealth* health;
 };
 static_assert(alignof(struct ncclIbResiliency) == 128, "ncclIbResiliency must be 128-byte aligned");
 static_assert((sizeof(struct ncclIbResiliency) % 128) == 0, "ncclIbResiliency size must be a 128-byte multiple");
@@ -277,6 +282,11 @@ ncclResult_t ncclIbResiliencySenderQpsToRts(struct ncclIbResiliency* resCtx, str
 ncclResult_t ncclIbResiliencyReceiverQpsCreateToRts(struct ncclIbResiliency* resCtx, struct ncclIbConnectionMetadata* remInfo, struct ncclIbResiliencyInfo* localResiliencyInfo);
 
 ncclResult_t ncclIbResiliencyClose(struct ncclIbResiliency* resCtx);
+
+// Applies health-probe state changes published by the health thread: forces
+// failover of devices whose path the probes declared down. Called from the
+// proxy progress path.
+ncclResult_t occlIbResiliencyHealthApply(struct ncclIbResiliency* resCtx);
 
 // Allow resiliency context to reuse the memory registration
 // Receiver side registers the memory for completion records and sends the

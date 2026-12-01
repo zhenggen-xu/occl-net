@@ -217,6 +217,7 @@ if(BUILD_IB_TRANSPORT_PLUGIN)
     src/transport/net_ib/connect.cc
     src/transport/net_ib/gdr.cc
     src/transport/net_ib/init.cc
+    src/transport/net_ib/occl_health_probe.cc
     src/transport/net_ib/p2p.cc
     src/transport/net_ib/p2p_resiliency.cc
     src/transport/net_ib/reg.cc

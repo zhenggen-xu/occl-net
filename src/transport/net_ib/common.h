@@ -134,6 +134,10 @@ struct alignas(64) ncclIbDev {
   // threads during QP rejoin. It is a standalone timestamp, so relaxed atomics
   // are sufficient. Lives as long as the device entry.
   uint64_t portActiveNs = 0;
+  // clockNano() of the last IBV_EVENT_PORT_ERR on this port, 0 if none. Same
+  // writer, readers and memory order as portActiveNs; the port is considered
+  // down while portErrNs > portActiveNs.
+  uint64_t portErrNs = 0;
 };
 
 #define MAX_IB_DEVS  32

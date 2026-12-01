@@ -92,6 +92,8 @@ hardware support procedures.
 | CQE/QP fatal event | `async fatal event on QP`, `Got CQE with error`, peer/vendor/HCA fields. | 2, then 7 |
 | Failover loop or permanent failure | Failed QP, replacement QP, probe/rejoin retry budget, permanent-error records. | 2 |
 | Traffic stalls while a path drops packets with its link up; failover and `primaryFailback=1` repeat every few seconds | `marked as failed`, `Locally rebuilt QP`, `Activated peer-ready QP ... primaryFailback=1` cycling at the probe delay. | Set `OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS` (see the README "Rejoin timing" section). |
+| Failover takes minutes at the default `NCCL_IB_TIMEOUT`/`NCCL_IB_RETRY_CNT` | `marked as failed` only after 60 s or more, in waves. | Enable `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE=1` (see the README "Health probes" section) or lower `NCCL_IB_TIMEOUT`. |
+| Health probes declare a path down without a real failure | `Health probe: path of devIndex ... is DOWN (probes failed)` under heavy congestion. | Raise `..._HEALTH_PROBE_TIMEOUT` or `..._HEALTH_PROBE_FAILURES`; check `per-minute limit` WARNs. |
 | Traffic on surviving ports stalls for tens of seconds right after a failed port comes back | `ibv_modify_qp failed with 110 ... retrying` during rejoin RTR. | Set `OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS` so rejoin waits for the port to settle. |
 | Rejoin stalls | `Local port is not active`, `Locally rebuilt QP`, `Waiting for peer-ready`, peer-ready backoff. | 2, then 7 |
 | Throughput regression or imbalance | FRM placement/latency output, per-QP skew, rail selection. | 1, then 3–5 |

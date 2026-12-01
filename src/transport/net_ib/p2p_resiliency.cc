@@ -15,6 +15,7 @@
 #include "p2p_resiliency.h"
 #include "p2p.h" // For replay (ncclIbMultiSend() and ncclIbPostFifo())
 #include "connect.h" // For ncclIbCreateQp()
+#include "occl_health_probe.h"
 
 NCCL_PARAM(IbResiliencyPortFailover, "IB_RESILIENCY_PORT_FAILOVER", 1);
 NCCL_PARAM(IbResiliencyPortFailoverMaxAttempts, "IB_RESILIENCY_PORT_FAILOVER_MAX_ATTEMPTS", 1);
@@ -666,6 +667,11 @@ static ncclResult_t ncclIbResiliencyTryRejoinSingleQp(struct ncclIbResiliency* r
   uint64_t elapsed = now - qpInfo->lastAttemptNs;
   if (elapsed < rejoinDelayNs) return ncclSuccess;
   qpInfo->lastAttemptNs = now;
+  // With health probing, fail back only once the probes see the path working again.
+  if (resCtx->health != NULL && qp->devIndex >= 0 && qp->devIndex < resCtx->health->ndevs &&
+      occlIbHealthIsDown(&resCtx->health->devs[qp->devIndex])) {
+    return ncclSuccess;
+  }
 
   if (qp->remDevIdx < 0 || qp->remDevIdx >= resCtx->baseComm->nRemDevs || qpCold->remQpn == 0) {
     WARN("NET/IB: %s: Skipping QP rejoin due to incomplete remote info (qpIndex=%d, remDevIdx=%d, remQpn=%u, comm=%p).",
@@ -1454,6 +1460,7 @@ ncclResult_t ncclIbResiliencyDestroy(struct ncclIbResiliency** resCtx) {
   if (resCtx == NULL || *resCtx == NULL) {
     return ncclSuccess;
   }
+  (void)occlIbHealthDestroy(*resCtx);
   free(*resCtx);
   *resCtx = NULL;
   return ncclSuccess;
@@ -1606,6 +1613,7 @@ ncclResult_t ncclIbResiliencySenderCreateQps(struct ncclIbResiliency* resCtx, st
   for (int i = 0; i < resCtx->ndevs; i++) {
     localResiliencyInfo->readyStateRkeys[i] = resCtx->devs[i].readyStateMr->rkey;
   }
+  NCCLCHECK(occlIbHealthCreate(resCtx, localResiliencyInfo));
   return ncclSuccess;
 }
 
@@ -1633,6 +1641,7 @@ ncclResult_t ncclIbResiliencySenderQpsToRts(struct ncclIbResiliency* resCtx, str
   for (int i = 0; i < resCtx->baseComm->nRemDevs; i++) {
     resCtx->remoteReadyStateRkeys[i] = remInfo->resiliencyInfo.readyStateRkeys[i];
   }
+  NCCLCHECK(occlIbHealthConnect(resCtx, remInfo));
   return ncclSuccess;
 }
 
@@ -1678,6 +1687,8 @@ ncclResult_t ncclIbResiliencyReceiverQpsCreateToRts(struct ncclIbResiliency* res
   for (int i = 0; i < resCtx->baseComm->nRemDevs; i++) {
     resCtx->remoteReadyStateRkeys[i] = remInfo->resiliencyInfo.readyStateRkeys[i];
   }
+  NCCLCHECK(occlIbHealthCreate(resCtx, localResiliencyInfo));
+  NCCLCHECK(occlIbHealthConnect(resCtx, remInfo));
   return ncclSuccess;
 }
 
@@ -1685,6 +1696,7 @@ ncclResult_t ncclIbResiliencyClose(struct ncclIbResiliency* resCtx) {
   if (resCtx == NULL) {
     return ncclSuccess;
   }
+  NCCLCHECK(occlIbHealthDestroy(resCtx));
   INFO(NCCL_NET, "NET/IB: %s: Destroying %d probing QPs for resiliency context (comm=%p)", __func__, resCtx->nProbingQps, resCtx->baseComm);
   for (int qpIndex = 0; qpIndex < resCtx->nProbingQps; qpIndex++) {
     struct ncclIbQp* probingQp = &resCtx->probingQps[qpIndex];
@@ -1787,7 +1799,82 @@ ncclResult_t ncclIbResiliencyHandleCompletionError(struct ncclIbResiliency* resC
   return ncclSuccess;
 }
 
+/**
+ * @brief Applies health-probe state changes published by the health thread.
+ *
+ * For every device the probes declared DOWN while it is still in service, the
+ * device is marked failed (its lanes move to their standby paths) and its data
+ * QPs are moved to the error state. Their outstanding work requests then
+ * complete with IBV_WC_WR_FLUSH_ERR right away and go through the existing
+ * failover/replay path instead of waiting for the transport retry timeout.
+ *
+ * Safeguards: nothing is done when no other device of the context is usable
+ * (congestion or a remote problem; failing over gains nothing), or when the
+ * device already had OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_MAX_FAILOVERS_PER_MIN
+ * health-triggered failovers in the last minute. In both cases detection falls
+ * back to the transport timeout.
+ * @param[in,out] resCtx Resiliency context with health probing enabled.
+ * @return ncclSuccess, or the error of the failover or QP state change.
+ * @note Runs on the proxy progress thread that owns @p resCtx.
+ */
+ncclResult_t occlIbResiliencyHealthApply(struct ncclIbResiliency* resCtx) {
+  struct occlIbHealth* health = resCtx->health;
+  if (health == NULL) return ncclSuccess;
+  const uint32_t seq = __atomic_load_n(&health->eventSeq, __ATOMIC_ACQUIRE);
+  if (seq == health->appliedSeq) return ncclSuccess;
+  health->appliedSeq = seq;
+
+  const int ndevs = std::min(resCtx->ndevs, health->ndevs);
+  const uint64_t now = clockNano();
+  for (int d = 0; d < ndevs; d++) {
+    struct occlIbHealthDev* hd = &health->devs[d];
+    if (!occlIbHealthIsDown(hd)) {
+      hd->allDownLogged = false;
+      continue;
+    }
+    if (resCtx->devs[d].state != ncclIbResiliencyDevStateOk) continue;
+
+    bool otherUsable = false;
+    for (int e = 0; e < ndevs; e++) {
+      if (e != d && resCtx->devs[e].state == ncclIbResiliencyDevStateOk && !occlIbHealthIsDown(&health->devs[e])) {
+        otherUsable = true;
+      }
+    }
+    if (!otherUsable) {
+      if (!hd->allDownLogged) {
+        INFO(NCCL_NET, "NET/IB: %s: Health probes fail on every device of comm %p; leaving failure detection to the transport timeout.", __func__, resCtx->baseComm);
+        hd->allDownLogged = true;
+      }
+      continue;
+    }
+    if (occlIbHealthRecentFailovers(hd, now) >= occlIbHealthMaxFailoversPerMinute()) {
+      if (!hd->rateLimitLogged) {
+        WARN("NET/IB: %s: Health-triggered failovers of device %d on comm %p reached the per-minute limit (%d); leaving failure detection to the transport timeout.",
+             __func__, d, resCtx->baseComm, occlIbHealthMaxFailoversPerMinute());
+        hd->rateLimitLogged = true;
+      }
+      continue;
+    }
+    hd->rateLimitLogged = false;
+    occlIbHealthRecordFailover(hd, now);
+
+    WARN("NET/IB: %s: Health probes report device %d unreachable. Forcing failover (%s comm=%p).", __func__, d, resCtx->baseComm->isSend ? "send" : "recv", resCtx->baseComm);
+    NCCLCHECK(ncclIbResiliencyHandleDeviceFailure(resCtx, d));
+    for (int qpIndex = 0; qpIndex < occlIbCommPhysicalQpCount(resCtx->baseComm); qpIndex++) {
+      struct ncclIbQp* qp = &resCtx->baseComm->qps[qpIndex];
+      if (qp->devIndex != d || qp->qp == NULL) continue;
+      struct ibv_qp_attr qpAttr;
+      memset(&qpAttr, 0, sizeof(qpAttr));
+      qpAttr.qp_state = IBV_QPS_ERR;
+      NCCLCHECK(wrap_ibv_modify_qp(qp->qp, &qpAttr, IBV_QP_STATE));
+    }
+    resCtx->inProgress = true;
+  }
+  return ncclSuccess;
+}
+
 ncclResult_t ncclIbResiliencyProgress(struct ncclIbResiliency* resCtx) {
+  if (resCtx->health != NULL) NCCLCHECK(occlIbResiliencyHealthApply(resCtx));
   if (resCtx->inProgress == false) {
     // No operations needs to be done
     return ncclSuccess;

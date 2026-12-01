@@ -53,6 +53,12 @@ struct ncclIbResiliencyInfo {
   // Exposed peer-ready state used for QP rejoin synchronization.
   uint64_t readyStateAddr;
   uint32_t readyStateRkeys[NCCL_IB_MAX_DEVS_PER_NIC];
+  // OCCL-NET health probing (OCCL_NET_IB_RESILIENCY_HEALTH_PROBE). Indexed by
+  // the sender's local device index; all zero when the sender has it disabled.
+  uint32_t healthReqQpn[NCCL_IB_MAX_DEVS_PER_NIC];
+  uint32_t healthRespQpn[NCCL_IB_MAX_DEVS_PER_NIC];
+  uint64_t healthTargetAddr[NCCL_IB_MAX_DEVS_PER_NIC];
+  uint32_t healthTargetRkey[NCCL_IB_MAX_DEVS_PER_NIC];
 };
 
 // Structure used to hold information needed to establish the communication
@@ -82,6 +88,8 @@ struct ncclIbConnectionMetadata {
 ncclResult_t ibQpToInit(struct ibv_qp* qp, uint8_t ibPort, unsigned int accessFlags);
 ncclResult_t ncclIbCreateQp(struct ncclIbQpCreateAttr* createQpAttrs, void* qp_context, struct ncclIbQp* qp);
 ncclResult_t ncclIbRtrQp(struct ibv_qp* qp, struct ncclIbGidInfo* sGidInfo, uint32_t dest_qp_num, struct ncclIbDevInfo* info, enum ibv_mtu localMtu, bool fifoTc, int tc, int sl);
+// Fills the attributes and mask of the INIT->RTR transition used by ncclIbRtrQp().
+void occlIbFillRtrAttr(struct ibv_qp_attr* qpAttr, int* attrMask, struct ncclIbGidInfo* sGidInfo, uint32_t destQpNum, struct ncclIbDevInfo* info, enum ibv_mtu localMtu, bool fifoTc, int tc, int sl);
 ncclResult_t ncclIbRtsQp(struct ibv_qp* qp);
 
 #endif // NET_IB_CONNECT_H_
