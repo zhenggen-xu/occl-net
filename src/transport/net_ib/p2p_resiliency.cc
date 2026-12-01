@@ -244,12 +244,73 @@ static inline bool ncclIbResiliencyReadyQpGetBit(const uint64_t* mask, int qpInd
 }
 
 // Uses existing probe delay as a conservative cooldown for QP rehabilitation.
-// User requested no extra tuning knobs, so this intentionally reuses the
-// already-available delay parameter.
+// It also paces peer-ready reads and their backoff. The interval between
+// rejoin attempts can be raised separately with
+// OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS (see occlIbResiliencyRejoinDelayNs()).
 static inline uint64_t ncclIbResiliencyQpRejoinCooldownNs() {
   int delayMs = ncclParamIbResiliencyPortFailoverProbeDelay();
   if (delayMs <= 0) delayMs = 1;
   return (uint64_t)delayMs * MSEC_TO_NSEC;
+}
+
+/**
+ * @brief Loads OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS.
+ * @return The configured rejoin delay in milliseconds, or -1 when unset.
+ * @note The value is cached after the first load, like NCCL_PARAM values.
+ */
+static int64_t occlIbResiliencyRejoinDelayMsParam() {
+  constexpr int64_t uninitialized = INT64_MIN;
+  static int8_t noCache = /*uninitialized*/ -1;
+  static int64_t cache = uninitialized;
+  if (COMPILER_ATOMIC_LOAD(&cache, std::memory_order_relaxed) == uninitialized) {
+    return ncclLoadParam("OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS", -1, uninitialized, &cache, &noCache);
+  }
+  return cache;
+}
+
+/**
+ * @brief Returns the minimum interval between rejoin attempts of a failed QP.
+ *
+ * The same interval is also the minimum time a local port must have been
+ * active again after a link flap before its QPs rejoin. A delay longer than the
+ * transport retry timeout keeps traffic on the failover path while the primary
+ * path silently drops packets (link up, traffic black-holed), instead of
+ * failing back to it every probe delay.
+ * @return OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS in nanoseconds when positive;
+ * otherwise ncclIbResiliencyQpRejoinCooldownNs(), the historical behavior.
+ */
+static inline uint64_t occlIbResiliencyRejoinDelayNs() {
+  int64_t delayMs = occlIbResiliencyRejoinDelayMsParam();
+  if (delayMs <= 0) return ncclIbResiliencyQpRejoinCooldownNs();
+  delayMs = std::min<int64_t>(delayMs, (int64_t)(UINT64_MAX / MSEC_TO_NSEC));
+  return (uint64_t)delayMs * MSEC_TO_NSEC;
+}
+
+/**
+ * @brief Defers a QP rejoin until its local port has been active for a full rejoin delay.
+ *
+ * After a link flap the host rebuilds the RoCE GID table and neighbor entries
+ * asynchronously. An RTR issued in that window can block the proxy progress
+ * thread for tens of seconds in ibv_modify_qp ETIMEDOUT retries, stalling the
+ * traffic that already failed over to healthy ports.
+ * @param[in,out] resCtx Resiliency context owning the QP.
+ * @param[in] qpIndex Physical QP index in [0, physical QP count).
+ * @param[in] now Current clockNano() timestamp.
+ * @param[in] rejoinDelayNs Required time since the last port-active event.
+ * @return true when the rejoin is deferred. The QP's next attempt is then
+ * scheduled for the moment the port has been active for @p rejoinDelayNs.
+ * @note Reads ncclIbDev::portActiveNs, written by the device async-event thread.
+ */
+static bool occlIbResiliencyDeferRejoinAfterLinkUp(struct ncclIbResiliency* resCtx, int qpIndex, uint64_t now, uint64_t rejoinDelayNs) {
+  struct ncclIbQp* qp = &resCtx->baseComm->qps[qpIndex];
+  struct ncclIbNetCommDevBase* devBase = ncclIbGetNetCommDevBase(resCtx->baseComm, qp->devIndex);
+  uint64_t portActiveNs = __atomic_load_n(&ncclIbDevs[devBase->ibDevN].portActiveNs, __ATOMIC_RELAXED);
+  if (portActiveNs == 0) return false;
+  if (portActiveNs <= now && now - portActiveNs >= rejoinDelayNs) return false;
+  INFO(NCCL_NET, "NET/IB: %s: Local port of QP index %d (devIndex=%d, comm=%p) became active recently. Rejoin once it has been active for %lu ms.",
+       __func__, qpIndex, qp->devIndex, resCtx->baseComm, (unsigned long)(rejoinDelayNs / MSEC_TO_NSEC));
+  resCtx->qpInfo[qpIndex].lastAttemptNs = portActiveNs;
+  return true;
 }
 
 static inline uint64_t ncclIbResiliencyPeerReadyBackoffNs(int failureCount) {
@@ -635,8 +696,9 @@ static ncclResult_t ncclIbResiliencyTryRejoinSingleQp(struct ncclIbResiliency* r
   struct ncclIbQp* qp = &resCtx->baseComm->qps[qpIndex];
   struct ncclIbQpColdFields* qpCold = ncclIbCommBaseGetQpCold(resCtx->baseComm, qp);
   uint64_t now = clockNano();
+  uint64_t rejoinDelayNs = occlIbResiliencyRejoinDelayNs();
   uint64_t elapsed = now - qpInfo->lastAttemptNs;
-  if (elapsed < ncclIbResiliencyQpRejoinCooldownNs()) return ncclSuccess;
+  if (elapsed < rejoinDelayNs) return ncclSuccess;
   qpInfo->lastAttemptNs = now;
 
   if (qp->remDevIdx < 0 || qp->remDevIdx >= resCtx->baseComm->nRemDevs || qpCold->remQpn == 0) {
@@ -657,6 +719,7 @@ static ncclResult_t ncclIbResiliencyTryRejoinSingleQp(struct ncclIbResiliency* r
     return ncclSuccess;
   }
   qpInfo->localPortRetryLogged = false;
+  if (occlIbResiliencyDeferRejoinAfterLinkUp(resCtx, qpIndex, now, rejoinDelayNs)) return ncclSuccess;
 
   struct ncclIbNetCommDevBase* devBase = ncclIbGetNetCommDevBase(resCtx->baseComm, qp->devIndex);
   struct ncclIbDevInfo* remDevInfo = &resCtx->baseComm->remDevs[qp->remDevIdx];

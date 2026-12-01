@@ -141,6 +141,7 @@ int capturedProbePosts = 0;
 int64_t testPortFailover = 1;
 int64_t testPortFailoverMaxAttempts = 1;
 int64_t testPortFailoverProbeDelay = 1000;
+int64_t testRejoinDelayMs = -1;
 /** @brief Records one generated resiliency-parameter lookup. */
 struct ResiliencyParameterLoadCall {
   std::string environment;
@@ -229,6 +230,7 @@ void ResetFakes() {
   testPortFailover = 1;
   testPortFailoverMaxAttempts = 1;
   testPortFailoverProbeDelay = 1000;
+  testRejoinDelayMs = -1;
   resiliencyParameterLoads.clear();
   std::memset(&fakeContext, 0, sizeof(fakeContext));
   std::memset(&fakeCq, 0, sizeof(fakeCq));
@@ -258,6 +260,7 @@ void ResetFakes() {
   for (int index = 0; index < MAX_IB_DEVS; index++) {
     ncclIbDevs[index].context = nullptr;
     ncclIbDevs[index].portNum = 0;
+    ncclIbDevs[index].portActiveNs = 0;
     std::memset(&ncclIbDevs[index].portAttr, 0, sizeof(ncclIbDevs[index].portAttr));
   }
 }
@@ -316,6 +319,7 @@ int64_t LoadResiliencyParameterForTest(const char* environment, int64_t defaultV
   if (std::strcmp(environment, "NCCL_IB_RESILIENCY_PORT_FAILOVER_PROBE_DELAY") == 0) {
     return testPortFailoverProbeDelay;
   }
+  if (std::strcmp(environment, "OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS") == 0) return testRejoinDelayMs;
   return defaultValue;
 }
 
@@ -880,6 +884,30 @@ TEST(P2pResiliencyDirectTest, LoadsFailoverParameters) {
       << "The probe-delay accessor must pass default one thousand to the loader";
   testPortFailover = 1;
   testPortFailoverProbeDelay = 1000;
+}
+
+/**
+ * @brief Verifies the rejoin-delay accessor key, default, override, and fallback.
+ */
+TEST(P2pResiliencyDirectTest, LoadsRejoinDelayParameter) {
+  SCOPED_TRACE("The rejoin delay must default to the probe-delay cooldown and accept an override.");
+  ResetFakes();
+  EXPECT_EQ(occlIbResiliencyRejoinDelayMsParam(), -1);
+  ASSERT_EQ(resiliencyParameterLoads.size(), 1u);
+  EXPECT_EQ(resiliencyParameterLoads[0].environment, "OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS");
+  EXPECT_EQ(resiliencyParameterLoads[0].defaultValue, -1);
+
+  // Unset and non-positive values keep the historical probe-delay cooldown.
+  for (int64_t unsetValue : {-1, 0}) {
+    testRejoinDelayMs = unsetValue;
+    EXPECT_EQ(occlIbResiliencyRejoinDelayNs(), 1000 * MSEC_TO_NSEC);
+  }
+
+  // A positive override changes only the rejoin delay; peer-ready pacing keeps the probe delay.
+  testRejoinDelayMs = 60000;
+  EXPECT_EQ(occlIbResiliencyRejoinDelayNs(), 60000 * MSEC_TO_NSEC);
+  EXPECT_EQ(ncclIbResiliencyQpRejoinCooldownNs(), 1000 * MSEC_TO_NSEC);
+  ResetFakes();
 }
 
 /**
@@ -2028,6 +2056,65 @@ TEST_F(ResiliencyFixture, DeviceReconciliation) {
   ctx.devs[0].state = ncclIbResiliencyDevStateError;
   ASSERT_EQ(ncclIbResiliencyReconcileDeviceStates(&ctx), ncclSuccess);
   EXPECT_EQ(ctx.devs[0].state, ncclIbResiliencyDevStateOk);
+}
+
+/**
+ * @brief Verifies the rejoin-delay override and the wait for a recently re-activated port.
+ */
+TEST_F(NetIbResiliencyTest, QpRejoinDelayAndLinkUpSettle) {
+  SCOPED_TRACE("Rejoin must honor the configured delay and wait for the port to settle after link-up.");
+  auto recvComm = std::make_unique<ncclIbRecvComm>();
+  ncclIbResiliency ctx = {};
+  constexpr uint64_t kSecondNs = 1000 * MSEC_TO_NSEC;
+
+  // With a 60 s rejoin delay, an attempt 2 s after the last one must be deferred untouched.
+  ResetRejoinScenario(recvComm.get(), &ctx, false);
+  testRejoinDelayMs = 60000;
+  ctx.qpInfo[0].lastAttemptNs = clockNano() - 2 * kSecondNs;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_EQ(fakes.queryPortCalls, 0);
+  EXPECT_STREQ(fakes.rejoinStages, "");
+  EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateFailed);
+
+  // Once the delay has elapsed, the rejoin must run every stage.
+  ctx.qpInfo[0].lastAttemptNs = clockNano() - 61 * kSecondNs;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_STREQ(fakes.rejoinStages, "RIETS");
+  EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateLocalReady);
+
+  // A port that became active 10 s ago must defer a 30 s-delay rejoin without consuming a retry,
+  // and schedule the next attempt from the port-active time.
+  ResetRejoinScenario(recvComm.get(), &ctx, false);
+  testRejoinDelayMs = 30000;
+  const uint64_t portActiveNs = clockNano() - 10 * kSecondNs;
+  ncclIbDevs[0].portActiveNs = portActiveNs;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_EQ(fakes.queryPortCalls, 1);
+  EXPECT_EQ(fakes.modifyQpCalls, 0);
+  EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateFailed);
+  EXPECT_EQ(ctx.qpInfo[0].failCount, 0);
+  EXPECT_EQ(ctx.qpInfo[0].lastAttemptNs, portActiveNs);
+
+  // The next attempt before the port has been active for 30 s must not even query the port.
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_EQ(fakes.queryPortCalls, 1);
+
+  // A port-active time in the future (event raced the clock read) must also defer.
+  ResetRejoinScenario(recvComm.get(), &ctx, false);
+  testRejoinDelayMs = 30000;
+  ncclIbDevs[0].portActiveNs = clockNano() + 10 * kSecondNs;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_EQ(fakes.modifyQpCalls, 0);
+  EXPECT_EQ(ctx.qpInfo[0].failCount, 0);
+
+  // A port that has been active for longer than the delay must rejoin normally.
+  ResetRejoinScenario(recvComm.get(), &ctx, false);
+  testRejoinDelayMs = 30000;
+  ncclIbDevs[0].portActiveNs = clockNano() - 31 * kSecondNs;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_STREQ(fakes.rejoinStages, "RIETS");
+  EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateLocalReady);
+  ResetFakes();
 }
 
 /**

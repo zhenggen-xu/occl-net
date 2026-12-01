@@ -224,6 +224,7 @@ change.
 | `NCCL_IB_RESILIENCY_PORT_FAILOVER` | `1` | Enable QP/device failover and QP rejoin. |
 | `NCCL_IB_RESILIENCY_PORT_FAILOVER_MAX_ATTEMPTS` | `1` | Maximum failed-request probe attempts. |
 | `NCCL_IB_RESILIENCY_PORT_FAILOVER_PROBE_DELAY` | `1000` ms | Delay before posting a failover probe. |
+| `OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS` | unset (`-1`) | Minimum time between rejoin attempts of a failed QP, and the minimum time a port must be active again after a link flap before its QPs rejoin. Unset or `<= 0` keeps the historical behavior (the probe delay). See [Rejoin timing](#rejoin-timing). |
 | `OCI_FRM_ENABLE` | `1` | Enable OCCL-NET CIM/FRM congestion-aware steering. |
 | `FRM_SPREAD_EPS_US` | `4` | FRM latency-spread threshold in microseconds. |
 | `FRM_ZERO_STAMP_HOLDOFF` | `2` | FRM holdoff for zero latency stamps. |
@@ -309,6 +310,37 @@ failures on one host, down to one surviving device in the group, while the
 peer’s corresponding network paths remain available. Recovery is not guaranteed 
 when both hosts lose devices and their surviving devices lack a configured path 
 between them.
+
+### Rejoin timing
+
+After a failover, each failed QP is periodically rebuilt and, once both peers
+report it ready, put back into service ("rejoin"/fail-back). By default a
+rejoin is attempted every `NCCL_IB_RESILIENCY_PORT_FAILOVER_PROBE_DELAY`
+(1 s). The rejoin checks the local port state and a peer-ready handshake that
+runs over a healthy path, not the rejoined path itself. When a path fails
+silently (link up, traffic dropped by the fabric, for example a routing or ACL
+black hole), the QP therefore fails back to the broken path about one second
+after failover, waits for the transport retry timeout, and fails over again.
+Traffic stalls for the whole duration of the fault.
+
+Set `OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS` to space rejoin attempts out:
+
+```bash
+export OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS=30000
+```
+
+- During a silent path failure, traffic stays on the failover path and pays
+  one transport-timeout stall per rejoin attempt (every 30 s above) instead of
+  one every second.
+- After a link flap, a QP rejoins only once its port has been active for the
+  same delay, so the host RoCE GID and neighbor state can settle first. An
+  earlier RTR can block the progress thread for tens of seconds in
+  `ibv_modify_qp` retries.
+- Fail-back happens no sooner than the delay after the path recovers.
+- The failover itself and the peer-ready polling interval are unchanged.
+
+Pick a value well above the failover detection time (set by `NCCL_IB_TIMEOUT`
+and `NCCL_IB_RETRY_CNT`). Unset the variable to roll back.
 
 ## Documentation
 

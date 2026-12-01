@@ -1093,6 +1093,7 @@ TEST(NetIbCommonTest, AsyncThreadMainBehavior) {
   EXPECT_EQ(device.stats.fatalErrorCount, 1);
   EXPECT_EQ(cqStats.fatalErrorCount, 1);
   EXPECT_EQ(qpStats.fatalErrorCount, 3);
+  EXPECT_NE(device.portActiveNs, 0u) << "A port-active event must record its time for QP rejoin";
 
   ResetAsyncEventTestState();
   ibv_async_event decodeFailureEvent = {};
@@ -1112,6 +1113,33 @@ TEST(NetIbCommonTest, AsyncThreadMainBehavior) {
   EXPECT_EQ(ncclIbAsyncThreadMain(&device), nullptr);
   EXPECT_EQ(asyncEventGetCalls, 1);
   EXPECT_EQ(asyncEventDecodeCalls, 1);
+  EXPECT_EQ(asyncEventAckCalls, 1);
+  ResetAsyncEventTestState();
+}
+
+/**
+ * @brief Verifies that only a port-active event records the port-active time.
+ */
+TEST(NetIbCommonTest, AsyncThreadRecordsPortActiveTime) {
+  ncclIbDev device = {};
+  ibv_context context = {};
+  device.context = &context;
+
+  ResetAsyncEventTestState();
+  ibv_async_event portError = {};
+  portError.event_type = IBV_EVENT_PORT_ERR;
+  queuedAsyncEvents.push_back(portError);
+  EXPECT_EQ(ncclIbAsyncThreadMain(&device), nullptr);
+  EXPECT_EQ(device.portActiveNs, 0u);
+
+  ResetAsyncEventTestState();
+  ibv_async_event portActive = {};
+  portActive.event_type = IBV_EVENT_PORT_ACTIVE;
+  queuedAsyncEvents.push_back(portActive);
+  const uint64_t beforeNs = clockNano();
+  EXPECT_EQ(ncclIbAsyncThreadMain(&device), nullptr);
+  EXPECT_GE(device.portActiveNs, beforeNs);
+  EXPECT_LE(device.portActiveNs, clockNano());
   EXPECT_EQ(asyncEventAckCalls, 1);
   ResetAsyncEventTestState();
 }

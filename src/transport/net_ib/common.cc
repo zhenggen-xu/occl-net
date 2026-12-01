@@ -311,10 +311,14 @@ void* ncclIbAsyncThreadMain(void* args) {
     case IBV_EVENT_GID_CHANGE:
       WARN("NET/IB : %s:%d GID table changed", dev->devName, dev->portNum);
       break;
+    case IBV_EVENT_PORT_ACTIVE:
+      // Lets QP rejoin wait for the port to settle after a link flap.
+      __atomic_store_n(&dev->portActiveNs, clockNano(), __ATOMIC_RELAXED);
+      WARN("NET/IB : %s:%d Got non-fatal async event: %s(%d)", dev->devName, dev->portNum, str, event.event_type);
+      break;
     case IBV_EVENT_PATH_MIG_ERR:
     case IBV_EVENT_PORT_ERR:
     case IBV_EVENT_PATH_MIG:
-    case IBV_EVENT_PORT_ACTIVE:
     case IBV_EVENT_SQ_DRAINED:
     case IBV_EVENT_LID_CHANGE:
     case IBV_EVENT_PKEY_CHANGE:
