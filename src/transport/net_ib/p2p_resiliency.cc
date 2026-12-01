@@ -590,6 +590,40 @@ static ncclResult_t ncclIbResiliencyTryActivatePeerReadyQps(struct ncclIbResilie
   return ncclSuccess;
 }
 
+/**
+ * @brief Re-resolves the local RoCE GID index of a device before a QP rejoin RTR.
+ *
+ * After a link flap the kernel can re-add the RoCE GID at a different GID-table
+ * index. The index cached at connection setup then points at an empty or a
+ * different entry and every rejoin RTR fails (ENODATA) until the retry budget
+ * is exhausted. The cached index is replaced only when the newly resolved index
+ * still maps to the GID that was exchanged with the peer at connect time.
+ * @param[in,out] devBase Communicator device whose cached GID index may be updated.
+ * @param[in] devIndex Local device index, used for logging only.
+ * @param[in] comm Owning communicator, used for logging only.
+ * @return ncclSuccess, or the error returned by the GID-index lookup or GID query.
+ * @note Runs on the proxy progress thread that owns @p comm; no locking is required.
+ */
+static ncclResult_t occlIbResiliencyRefreshLocalGidIndex(struct ncclIbNetCommDevBase* devBase, int devIndex, struct ncclIbNetCommBase* comm) {
+  if (devBase->gidInfo.link_layer != IBV_LINK_LAYER_ETHERNET) return ncclSuccess;
+  ncclIbDev* ibDev = &ncclIbDevs[devBase->ibDevN];
+  int gidIndex = devBase->gidInfo.localGidIndex;
+  NCCLCHECK(ncclIbGetGidIndex(ibDev->context, ibDev->portNum, &ibDev->portAttr, &gidIndex));
+  if (gidIndex == devBase->gidInfo.localGidIndex) return ncclSuccess;
+
+  union ibv_gid gid;
+  NCCLCHECK(wrap_ibv_query_gid(ibDev->context, ibDev->portNum, gidIndex, &gid));
+  if (memcmp(&gid, &devBase->gidInfo.localGid, sizeof(gid)) != 0) {
+    INFO(NCCL_NET, "NET/IB: %s: Resolved GID index %d on devIndex=%d no longer holds the connected GID. Keeping GID index %d (comm=%p).",
+         __func__, gidIndex, devIndex, devBase->gidInfo.localGidIndex, comm);
+    return ncclSuccess;
+  }
+  INFO(NCCL_NET, "NET/IB: %s: Local GID index moved %d -> %d on devIndex=%d (comm=%p).",
+       __func__, devBase->gidInfo.localGidIndex, gidIndex, devIndex, comm);
+  devBase->gidInfo.localGidIndex = gidIndex;
+  return ncclSuccess;
+}
+
 // Attempt a single QP rehabilitation for a failed QP.
 // The sequence mirrors the original connect path:
 // RESET -> INIT -> ECE -> RTR -> RTS, then publish local-ready for peer synchronization.
@@ -648,6 +682,10 @@ static ncclResult_t ncclIbResiliencyTryRejoinSingleQp(struct ncclIbResiliency* r
       INFO(NCCL_NET, "NET/IB: %s: Cached ECE is not supported during rejoin of QP index %d (qp_num=%u, devIndex=%d, comm=%p). Continuing without reduced ECE.",
            __func__, qpIndex, qp->qp->qp_num, qp->devIndex, resCtx->baseComm);
     }
+  }
+  res = occlIbResiliencyRefreshLocalGidIndex(devBase, qp->devIndex, resCtx->baseComm);
+  if (res != ncclSuccess) {
+    return ncclIbResiliencyMarkQpRejoinFailure(resCtx, qpIndex, "GID");
   }
   res = ncclIbRtrQp(qp->qp, &devBase->gidInfo, qpCold->remQpn, remDevInfo, localPortMtu, fifoTc, resCtx->baseComm->connTc, resCtx->baseComm->connSl);
   if (res != ncclSuccess) {
