@@ -91,6 +91,8 @@ hardware support procedures.
 | Connection or QP setup failure | QP-created records, GID/RoCE settings, `ibv_modify_qp` errors. | 5, then 6, then 7 |
 | CQE/QP fatal event | `async fatal event on QP`, `Got CQE with error`, peer/vendor/HCA fields. | 2, then 7 |
 | Failover loop or permanent failure | Failed QP, replacement QP, probe/rejoin retry budget, permanent-error records. | 2 |
+| Traffic stalls while a path drops packets with its link up; failover and `primaryFailback=1` repeat every few seconds | `marked as failed`, `Locally rebuilt QP`, `Activated peer-ready QP ... primaryFailback=1` cycling at the probe delay. | Set `OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS` (see the README "Rejoin timing" section). |
+| Traffic on surviving ports stalls for tens of seconds right after a failed port comes back | `ibv_modify_qp failed with 110 ... retrying` during rejoin RTR. | Set `OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS` so rejoin waits for the port to settle. |
 | Rejoin stalls | `Local port is not active`, `Locally rebuilt QP`, `Waiting for peer-ready`, peer-ready backoff. | 2, then 7 |
 | Throughput regression or imbalance | FRM placement/latency output, per-QP skew, rail selection. | 1, then 3–5 |
 | ECE-related connection or rejoin issue | ECE configuration or cached-ECE rejoin records. | 6 |
