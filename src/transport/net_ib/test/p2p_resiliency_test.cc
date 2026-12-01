@@ -81,6 +81,14 @@ struct ResiliencyFakes {
   enum ibv_mtu rtrLocalMtu = IBV_MTU_256;
   enum ibv_mtu rtrRemoteMtu = IBV_MTU_256;
   bool rtrFifoTc = false;
+  int rtrGidIndex = -1;
+  ncclResult_t getGidIndexResult = ncclSuccess;
+  int getGidIndexCalls = 0;
+  int resolvedGidIndex = -1;
+  ncclResult_t queryGidResult = ncclSuccess;
+  int queryGidCalls = 0;
+  int queriedGidIndex = -1;
+  union ibv_gid queriedGid = {};
   ncclResult_t rtsQpResult = ncclSuccess;
   int rtsQpCalls = 0;
   struct ibv_qp* rtsQp = nullptr;
@@ -724,9 +732,48 @@ ncclResult_t ibQpToInit(struct ibv_qp* qp, uint8_t port, unsigned int access) {
 }
 
 /**
+ * @brief Resolves the fake RoCE GID index used before a rejoin RTR.
+ * @param[in] context NULL or a fake device context; ignored by this test double.
+ * @param[in] portNum Port number in [0, UINT8_MAX]; ignored by this test double.
+ * @param[in] portAttr NULL or valid port attributes; ignored by this test double.
+ * @param[in,out] gidIndex Valid storage holding the cached index; overwritten with the
+ * configured index when it is non-negative.
+ * @return The configured GID-index lookup result.
+ * @note Side effects: Records the call.
+ */
+ncclResult_t ncclIbGetGidIndex(struct ibv_context* context, uint8_t portNum, struct ibv_port_attr* portAttr, int* gidIndex) {
+  (void)context;
+  (void)portNum;
+  (void)portAttr;
+  fakes.getGidIndexCalls++;
+  if (fakes.getGidIndexResult != ncclSuccess) return fakes.getGidIndexResult;
+  if (fakes.resolvedGidIndex >= 0) *gidIndex = fakes.resolvedGidIndex;
+  return ncclSuccess;
+}
+
+/**
+ * @brief Returns the configured GID for one fake GID-table index.
+ * @param[in] context NULL or a fake device context; ignored by this test double.
+ * @param[in] portNum Port number in [0, UINT8_MAX]; ignored by this test double.
+ * @param[in] index GID-table index in [INT_MIN, INT_MAX], recorded without validation.
+ * @param[out] gid Valid storage receiving the configured GID on success.
+ * @return The configured GID query result.
+ * @note Side effects: Records the call and queried index.
+ */
+ncclResult_t wrap_ibv_query_gid(struct ibv_context* context, uint8_t portNum, int index, union ibv_gid* gid) {
+  (void)context;
+  (void)portNum;
+  fakes.queryGidCalls++;
+  fakes.queriedGidIndex = index;
+  if (fakes.queryGidResult != ncclSuccess) return fakes.queryGidResult;
+  *gid = fakes.queriedGid;
+  return ncclSuccess;
+}
+
+/**
  * @brief Records one fake transition of a QP to RTR.
  * @param[in] qp NULL or a fake QP; recorded without dereferencing.
- * @param[in] gid NULL or valid local GID information; ignored by this test double.
+ * @param[in] gid NULL or valid local GID information whose GID index is recorded.
  * @param[in] remoteQpn Remote QP number in [0, UINT32_MAX].
  * @param[in] remoteDevice Valid non-NULL remote device information whose MTU is recorded.
  * @param[in] localMtu Active MTU selected from the local physical port.
@@ -739,10 +786,10 @@ ncclResult_t ibQpToInit(struct ibv_qp* qp, uint8_t port, unsigned int access) {
 ncclResult_t ncclIbRtrQp(struct ibv_qp* qp, struct ncclIbGidInfo* gid,
     uint32_t remoteQpn, struct ncclIbDevInfo* remoteDevice,
     enum ibv_mtu localMtu, bool fifoTc, int trafficClass, int serviceLevel) {
-  (void)gid;
   (void)trafficClass;
   (void)serviceLevel;
   RecordRejoinStage('T');
+  fakes.rtrGidIndex = gid != nullptr ? gid->localGidIndex : -1;
   fakes.rtrQpCalls++;
   fakes.rtrQp = qp;
   fakes.rtrRemoteQpn = remoteQpn;
@@ -2136,6 +2183,86 @@ TEST_F(NetIbResiliencyTest, QpRejoinLifecycle) {
   EXPECT_EQ(ctx.qpInfo[0].failCount, 1);
   EXPECT_TRUE(ctx.inProgress);
   EXPECT_STREQ(fakes.rejoinStages, "RIET");
+}
+
+/**
+ * @brief Verifies that a RoCE rejoin re-resolves a GID index that moved after a link flap.
+ */
+TEST_F(NetIbResiliencyTest, QpRejoinRefreshesMovedRoceGidIndex) {
+  SCOPED_TRACE("A RoCE rejoin must follow the connected GID to its current GID-table index.");
+  auto recvComm = std::make_unique<ncclIbRecvComm>();
+  ncclIbResiliency ctx = {};
+  union ibv_gid connectedGid = {};
+  connectedGid.raw[10] = 0xff;
+  connectedGid.raw[11] = 0xff;
+  connectedGid.raw[15] = 0x13;
+  /** @brief Rebuilds one failed RoCE QP whose GID was cached at index 3. */
+  auto resetRoceScenario = [&]() {
+    ResetRejoinScenario(recvComm.get(), &ctx, false);
+    struct ncclIbGidInfo* gidInfo = &recvComm->devs[0].base.gidInfo;
+    gidInfo->link_layer = IBV_LINK_LAYER_ETHERNET;
+    gidInfo->localGidIndex = 3;
+    gidInfo->localGid = connectedGid;
+  };
+
+  // The GID moved from index 3 to 4 with the same value: RTR must use index 4.
+  resetRoceScenario();
+  fakes.resolvedGidIndex = 4;
+  fakes.queriedGid = connectedGid;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_EQ(fakes.getGidIndexCalls, 1);
+  EXPECT_EQ(fakes.queryGidCalls, 1);
+  EXPECT_EQ(fakes.queriedGidIndex, 4);
+  EXPECT_EQ(fakes.rtrGidIndex, 4);
+  EXPECT_EQ(recvComm->devs[0].base.gidInfo.localGidIndex, 4);
+  EXPECT_STREQ(fakes.rejoinStages, "RIETS");
+  EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateLocalReady);
+
+  // An unchanged index must not query the GID table.
+  resetRoceScenario();
+  fakes.resolvedGidIndex = 3;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_EQ(fakes.getGidIndexCalls, 1);
+  EXPECT_EQ(fakes.queryGidCalls, 0);
+  EXPECT_EQ(fakes.rtrGidIndex, 3);
+  EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateLocalReady);
+
+  // A resolved index holding a different GID must keep the connected index.
+  resetRoceScenario();
+  fakes.resolvedGidIndex = 4;
+  fakes.queriedGid = connectedGid;
+  fakes.queriedGid.raw[15] = 0x14;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_EQ(fakes.queryGidCalls, 1);
+  EXPECT_EQ(fakes.rtrGidIndex, 3);
+  EXPECT_EQ(recvComm->devs[0].base.gidInfo.localGidIndex, 3);
+
+  // A failed GID lookup must stop before RTR and consume one rejoin retry.
+  resetRoceScenario();
+  fakes.getGidIndexResult = ncclSystemError;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_EQ(fakes.rtrQpCalls, 0);
+  EXPECT_STREQ(fakes.rejoinStages, "RIE");
+  EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateFailed);
+  EXPECT_EQ(ctx.qpInfo[0].failCount, 1);
+
+  // A failed GID query must also stop before RTR.
+  resetRoceScenario();
+  fakes.resolvedGidIndex = 4;
+  fakes.queryGidResult = ncclSystemError;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_EQ(fakes.rtrQpCalls, 0);
+  EXPECT_EQ(ctx.qpInfo[0].failCount, 1);
+  EXPECT_EQ(recvComm->devs[0].base.gidInfo.localGidIndex, 3);
+
+  // InfiniBand GIDs do not move this way, so the lookup must be skipped.
+  resetRoceScenario();
+  recvComm->devs[0].base.gidInfo.link_layer = IBV_LINK_LAYER_INFINIBAND;
+  fakes.resolvedGidIndex = 4;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_EQ(fakes.getGidIndexCalls, 0);
+  EXPECT_EQ(fakes.rtrGidIndex, 3);
+  EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateLocalReady);
 }
 
 /**
