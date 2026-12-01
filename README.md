@@ -359,7 +359,8 @@ about 1-3 minutes. Port-down events are not acted on by default.
 With `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE=1`, each resiliency context also
 creates two small RC QPs per device with a short transport timeout:
 
-- a requester QP that reads 8 bytes from the peer;
+- a requester QP that reads the peer's view of every path of the connection
+  (8 bytes per device);
 - a responder QP that serves the peer's reads.
 
 A background thread (`OCCL IbHealth`) probes every device of every
@@ -369,9 +370,22 @@ connection every `..._INTERVAL_MS`. It declares a device's path down after
 its data QPs to the error state. It does so at the connection's next send,
 receive or test call, so a sender that is still waiting for a CTS switches
 paths before its next post. In-flight requests on those QPs are flushed into the
-regular failover and replay path, so detection takes about 1-2 s regardless of
-`NCCL_IB_TIMEOUT`. A failed QP rejoins (fails back) only after the probes see
-the path working again, so a black-holed path is not reused.
+regular failover and replay path. A failed probe takes
+(`..._RETRY_CNT` + 1) transport tries, so detection takes about
+`..._FAILURES` x (`..._RETRY_CNT` + 1) tries plus up to one interval,
+regardless of `NCCL_IB_TIMEOUT`. NICs enforce a minimum per-try ACK timeout:
+on ConnectX-8 (firmware 40.48) a try takes at least about 0.47 s for any
+`..._TIMEOUT` up to 16, so the defaults detect a black hole in about 5.6-6 s.
+
+Each side also publishes its view of every path of the connection (probe
+failure streak and local port state) in the buffer of every device, and each
+probe reads the peer's whole view. A probe that succeeds on any healthy device
+therefore reports, within one interval, that the peer's port of another path
+went down or that the peer's probes on it fail; that path is declared down
+too. A link-down at either end is acted on by both sides within about one
+interval instead of after the probe failures. A path comes back up only when
+both sides' probes succeed again. A failed QP rejoins (fails back) only after
+that, so a black-holed path is not reused.
 
 Safeguards:
 
@@ -382,8 +396,8 @@ Safeguards:
   per minute;
 - a path whose probes never succeeded is never declared down.
 
-Cost: 2 extra QPs and one 8-byte RDMA read per device, connection and
-interval. Both peers must run a build with health probes; a peer without
+Cost: 2 extra QPs and one RDMA read of 8 bytes per device, per device,
+connection and interval. Both peers must run a build with health probes; a peer without
 them disables probing for that connection. Unset the variable to roll back.
 
 ## Documentation

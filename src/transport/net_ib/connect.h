@@ -59,6 +59,8 @@ struct ncclIbResiliencyInfo {
   uint32_t healthRespQpn[NCCL_IB_MAX_DEVS_PER_NIC];
   uint64_t healthTargetAddr[NCCL_IB_MAX_DEVS_PER_NIC];
   uint32_t healthTargetRkey[NCCL_IB_MAX_DEVS_PER_NIC];
+  // Layout of the probe buffer (OCCL_IB_HEALTH_FORMAT_PEER_VIEW); zero when disabled.
+  uint32_t healthFormat;
 };
 
 // Structure used to hold information needed to establish the communication

@@ -27,6 +27,14 @@
 // it marks the device failed and moves its data QPs to the error state, so the
 // in-flight requests are flushed into the existing failover/replay path. QP
 // rejoin (fail-back) waits until the device is UP again.
+//
+// Each side also publishes its view of every path (one word per device: probe
+// failure streak and local port state) in the buffer of every device, and each
+// probe reads the peer's whole view. A probe that succeeds on any healthy
+// device therefore tells this side within one interval that the peer's port
+// of another device went down or that the peer's probes on it fail. Such a
+// path is declared DOWN too, and comes back UP only once both sides' evidence
+// is clear.
 
 #ifndef OCCL_HEALTH_PROBE_H_
 #define OCCL_HEALTH_PROBE_H_
@@ -46,22 +54,34 @@ constexpr int OCCL_IB_HEALTH_DOWN = 1;
 constexpr int OCCL_IB_HEALTH_RATE_SLOTS = 16;
 constexpr uint64_t OCCL_IB_HEALTH_RATE_WINDOW_NS = 60ULL * 1000000000ULL;
 constexpr uint32_t OCCL_IB_HEALTH_PSN_MASK = 0xffffffu;
-// Words of the per-device probe buffer: [0] published to the peer (read by its
-// probes), [1] local destination of this side's probes (the peer's word 0).
-constexpr int OCCL_IB_HEALTH_BUF_WORDS = 2;
-// Published word layout: bits 0-23 requester PSN the peer's responder must
-// expect next, bit 32 valid, bits 40-47 consecutive failed probes (saturating).
+// Per-device probe buffer: words [0, NCCL_IB_MAX_DEVS_PER_NIC) hold this side's
+// view of every path, published to the peer (one copy per device, so a probe on
+// any device reads all of it); the next NCCL_IB_MAX_DEVS_PER_NIC words receive
+// the peer's view read by this device's probe.
+constexpr int OCCL_IB_HEALTH_BUF_WORDS = 2 * NCCL_IB_MAX_DEVS_PER_NIC;
+// Value of ncclIbResiliencyInfo::healthFormat for this buffer layout.
+constexpr uint32_t OCCL_IB_HEALTH_FORMAT_PEER_VIEW = 2;
+// Published word layout (one per path): bits 0-23 requester PSN the peer's
+// responder must expect next, bit 32 valid, bit 33 local port down, bits 40-47
+// consecutive failed probes (saturating).
 constexpr uint64_t OCCL_IB_HEALTH_WORD_VALID = 1ULL << 32;
+constexpr uint64_t OCCL_IB_HEALTH_WORD_PORT_DOWN = 1ULL << 33;
 constexpr int OCCL_IB_HEALTH_WORD_FAIL_SHIFT = 40;
 // Peer failures (while this side's probes succeed) that trigger a rebuild of this side's responder.
 constexpr int OCCL_IB_HEALTH_PEER_FAILURES_FOR_RESPONDER_REBUILD = 2;
 constexpr uint64_t OCCL_IB_HEALTH_RESPONDER_REBUILD_BACKOFF_NS = 2ULL * 1000000000ULL;
 constexpr int OCCL_IB_HEALTH_RESPONDER_REBUILD_MAX_ATTEMPTS = 3;
 
-/** @brief Builds the word a side publishes for its peer's responder. */
-static inline uint64_t occlIbHealthEncodeWord(uint32_t psn, int consecutiveFailures) {
+/** @brief Index of this side's published word for path @p devIndex in a probe buffer. */
+static inline int occlIbHealthPubWord(int devIndex) { return devIndex; }
+/** @brief Index of the peer's word for path @p devIndex, as read by this device's probe. */
+static inline int occlIbHealthPeerWord(int devIndex) { return NCCL_IB_MAX_DEVS_PER_NIC + devIndex; }
+
+/** @brief Builds the word a side publishes for one path. */
+static inline uint64_t occlIbHealthEncodeWord(uint32_t psn, int consecutiveFailures, bool portDown = false) {
   const uint64_t fails = (uint64_t)(consecutiveFailures < 0 ? 0 : (consecutiveFailures > 255 ? 255 : consecutiveFailures));
-  return OCCL_IB_HEALTH_WORD_VALID | (fails << OCCL_IB_HEALTH_WORD_FAIL_SHIFT) | (uint64_t)(psn & 0xffffffu);
+  return OCCL_IB_HEALTH_WORD_VALID | (portDown ? OCCL_IB_HEALTH_WORD_PORT_DOWN : 0) |
+         (fails << OCCL_IB_HEALTH_WORD_FAIL_SHIFT) | (uint64_t)(psn & 0xffffffu);
 }
 /** @brief Returns whether a word read from the peer is valid. */
 static inline bool occlIbHealthWordValid(uint64_t word) { return (word & OCCL_IB_HEALTH_WORD_VALID) != 0; }
@@ -69,6 +89,8 @@ static inline bool occlIbHealthWordValid(uint64_t word) { return (word & OCCL_IB
 static inline uint32_t occlIbHealthWordPsn(uint64_t word) { return (uint32_t)(word & 0xffffffu); }
 /** @brief Returns the consecutive failed probes published in a peer word. */
 static inline int occlIbHealthWordFailures(uint64_t word) { return (int)((word >> OCCL_IB_HEALTH_WORD_FAIL_SHIFT) & 0xff); }
+/** @brief Returns whether the peer reports its own port of the path down. */
+static inline bool occlIbHealthWordPortDown(uint64_t word) { return (word & OCCL_IB_HEALTH_WORD_PORT_DOWN) != 0; }
 
 /**
  * @brief Health-probe state of one local device of a resiliency context.
@@ -117,6 +139,9 @@ struct occlIbHealthDev {
   // responder's cached source GID can go stale, so only then is a rebuild allowed.
   uint64_t respPortActiveNs;
   int respRebuildAttempts;  // within the current flap episode
+  // The peer's latest view of this path, read by a probe on any device, reports
+  // its port down or its probes failing. Keeps the path DOWN.
+  bool peerDown;
 
   // Health thread -> proxy thread.
   int state;
@@ -161,7 +186,7 @@ static inline bool occlIbHealthRecordProbe(struct occlIbHealthDev* dev, bool ok,
     dev->armed = true;
     dev->consecutiveFailures = 0;
     if (dev->consecutiveSuccesses < INT_MAX) dev->consecutiveSuccesses++;
-    if (state == OCCL_IB_HEALTH_DOWN && dev->consecutiveSuccesses >= threshold) {
+    if (state == OCCL_IB_HEALTH_DOWN && dev->consecutiveSuccesses >= threshold && !dev->peerDown) {
       __atomic_store_n(&dev->state, OCCL_IB_HEALTH_UP, __ATOMIC_RELEASE);
       return true;
     }
@@ -187,6 +212,31 @@ static inline bool occlIbHealthRecordPortDown(struct occlIbHealthDev* dev) {
   if (__atomic_load_n(&dev->state, __ATOMIC_RELAXED) == OCCL_IB_HEALTH_DOWN) return false;
   __atomic_store_n(&dev->state, OCCL_IB_HEALTH_DOWN, __ATOMIC_RELEASE);
   return true;
+}
+
+/**
+ * @brief Records the peer's latest evidence about a path and updates the device state.
+ * @param[in,out] dev Device health state, owned by the health thread.
+ * @param[in] peerDown Whether the peer reports its port of the path down or its probes failing.
+ * @param[in] threshold Consecutive own successes needed to declare the path UP, >= 1.
+ * @return true when the device switched between UP and DOWN.
+ * @note A path whose probes never succeeded is not declared DOWN. Coming back UP needs both the
+ * peer's evidence to clear and this side's own probes to have succeeded @p threshold times.
+ */
+static inline bool occlIbHealthRecordPeer(struct occlIbHealthDev* dev, bool peerDown, int threshold) {
+  if (threshold < 1) threshold = 1;
+  dev->peerDown = peerDown;
+  const int state = __atomic_load_n(&dev->state, __ATOMIC_RELAXED);
+  if (peerDown) {
+    if (!dev->armed || state == OCCL_IB_HEALTH_DOWN) return false;
+    __atomic_store_n(&dev->state, OCCL_IB_HEALTH_DOWN, __ATOMIC_RELEASE);
+    return true;
+  }
+  if (state == OCCL_IB_HEALTH_DOWN && dev->consecutiveSuccesses >= threshold) {
+    __atomic_store_n(&dev->state, OCCL_IB_HEALTH_UP, __ATOMIC_RELEASE);
+    return true;
+  }
+  return false;
 }
 
 /** @brief Returns true when the health thread currently considers the device DOWN. */

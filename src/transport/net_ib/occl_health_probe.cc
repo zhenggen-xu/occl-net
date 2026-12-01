@@ -145,6 +145,7 @@ ncclResult_t occlIbHealthCreate(struct ncclIbResiliency* resCtx, struct ncclIbRe
     localInfo->healthTargetAddr[d] = (uint64_t)hd->buf;
     localInfo->healthTargetRkey[d] = hd->mr->rkey;
   }
+  localInfo->healthFormat = OCCL_IB_HEALTH_FORMAT_PEER_VIEW;
   resCtx->health = health;
   INFO(NCCL_NET, "NET/IB: %s: Created health-probe QPs for %d devices on comm %p.", __func__, ndevs, base);
   return ncclSuccess;
@@ -156,6 +157,7 @@ fail:
     localInfo->healthTargetAddr[d] = 0;
     localInfo->healthTargetRkey[d] = 0;
   }
+  localInfo->healthFormat = 0;
   return ret;
 }
 
@@ -212,13 +214,13 @@ ncclResult_t occlIbHealthConnect(struct ncclIbResiliency* resCtx, struct ncclIbC
   struct ncclIbNetCommBase* base = resCtx->baseComm;
   struct ncclIbResiliencyInfo* rem = &remInfo->resiliencyInfo;
 
-  bool peerReady = remInfo->ndevs == health->ndevs;
+  bool peerReady = remInfo->ndevs == health->ndevs && rem->healthFormat == OCCL_IB_HEALTH_FORMAT_PEER_VIEW;
   for (int d = 0; peerReady && d < health->ndevs; d++) {
     peerReady = rem->healthReqQpn[d] != 0 && rem->healthRespQpn[d] != 0 && rem->healthTargetRkey[d] != 0;
   }
   if (!peerReady) {
-    INFO(NCCL_NET, "NET/IB: %s: Health probes disabled on comm %p: the peer has no health QPs or a different device count (%d vs %d).",
-         __func__, base, remInfo->ndevs, health->ndevs);
+    INFO(NCCL_NET, "NET/IB: %s: Health probes disabled on comm %p: the peer has no health QPs, another probe format (%u vs %u) or a different device count (%d vs %d).",
+         __func__, base, rem->healthFormat, OCCL_IB_HEALTH_FORMAT_PEER_VIEW, remInfo->ndevs, health->ndevs);
     occlIbHealthFree(health);
     resCtx->health = nullptr;
     return ncclSuccess;
@@ -326,6 +328,38 @@ static bool occlIbHealthFailProbe(struct occlIbHealthDev* hd) {
   return occlIbHealthRecordProbe(hd, false, occlIbHealthThreshold());
 }
 
+/**
+ * @brief Applies the peer's view of every path, just read by a successful probe on @p readDev.
+ *
+ * A path is DOWN by the peer's evidence when the peer reports its own port of that path down or
+ * its probes on it failing @p threshold times in a row; it comes back UP once that evidence clears
+ * and this side's own probes succeed. Bumps eventSeq and logs every transition.
+ * @return true when any device changed state.
+ */
+static bool occlIbHealthApplyPeerView(struct occlIbHealth* health, int readDev) {
+  const int threshold = occlIbHealthThreshold();
+  const uint64_t* view = &health->devs[readDev].buf[occlIbHealthPeerWord(0)];
+  bool changed = false;
+  for (int d = 0; d < health->ndevs; d++) {
+    const uint64_t word = __atomic_load_n(&view[d], __ATOMIC_RELAXED);
+    if (!occlIbHealthWordValid(word)) continue;
+    const bool portDown = occlIbHealthWordPortDown(word);
+    const bool peerDown = portDown || occlIbHealthWordFailures(word) >= threshold;
+    struct occlIbHealthDev* hd = &health->devs[d];
+    if (!occlIbHealthRecordPeer(hd, peerDown, threshold)) continue;
+    changed = true;
+    if (occlIbHealthIsDown(hd)) {
+      WARN("NET/IB : Health probe: path of devIndex %d (%s:%d) on comm %p is DOWN (peer reports %s, read on devIndex %d).", d,
+           ncclIbDevs[hd->ibDevN].devName, hd->ibPort, health->comm, portDown ? "its port down" : "its probes failing", readDev);
+    } else {
+      INFO(NCCL_NET, "NET/IB : Health probe: path of devIndex %d (%s:%d) on comm %p is UP again.", d,
+           ncclIbDevs[hd->ibDevN].devName, hd->ibPort, health->comm);
+    }
+  }
+  if (changed) __atomic_add_fetch(&health->eventSeq, 1, __ATOMIC_RELEASE);
+  return changed;
+}
+
 bool occlIbHealthPollDev(struct occlIbHealth* health, int devIndex, uint64_t now, uint64_t* rebuildBlockedUntilNs) {
   struct occlIbHealthDev* hd = &health->devs[devIndex];
   bool changed = false;
@@ -338,11 +372,14 @@ bool occlIbHealthPollDev(struct occlIbHealth* health, int devIndex, uint64_t now
         if (!hd->probeOutstanding || wcs[i].wr_id != hd->probeWrId) continue;  // stale completion
         if (wcs[i].status == IBV_WC_SUCCESS) {
           hd->probeOutstanding = false;
+          // The peer's view first, so a success cannot declare this path UP while the peer still
+          // reports it down.
+          (void)occlIbHealthApplyPeerView(health, devIndex);
           changed |= occlIbHealthRecordProbe(hd, true, occlIbHealthThreshold());
           // After a local link flap, the peer cannot reach this side although
           // this side reaches the peer: the local responder's cached GID went
           // stale. Rebuild it with the PSN the peer will retry with.
-          const uint64_t peerWord = __atomic_load_n(&hd->buf[1], __ATOMIC_RELAXED);
+          const uint64_t peerWord = __atomic_load_n(&hd->buf[occlIbHealthPeerWord(devIndex)], __ATOMIC_RELAXED);
           const uint64_t localPortActiveNs = __atomic_load_n(&ncclIbDevs[hd->ibDevN].portActiveNs, __ATOMIC_RELAXED);
           const bool flapped = localPortActiveNs > hd->respPortActiveNs;
           if (flapped && occlIbHealthWordValid(peerWord) && occlIbHealthWordFailures(peerWord) == 0) {
@@ -387,8 +424,8 @@ bool occlIbHealthPollDev(struct occlIbHealth* health, int devIndex, uint64_t now
   if (!portDown && !hd->reqQpBroken && !hd->probeOutstanding && now - hd->lastProbeNs >= occlIbHealthIntervalNs()) {
     struct ibv_sge sge;
     memset(&sge, 0, sizeof(sge));
-    sge.addr = (uint64_t)&hd->buf[1];
-    sge.length = sizeof(uint64_t);
+    sge.addr = (uint64_t)&hd->buf[occlIbHealthPeerWord(0)];
+    sge.length = sizeof(uint64_t) * health->ndevs;
     sge.lkey = hd->mr->lkey;
     struct ibv_send_wr wr;
     memset(&wr, 0, sizeof(wr));
@@ -412,9 +449,13 @@ bool occlIbHealthPollDev(struct occlIbHealth* health, int devIndex, uint64_t now
     }
   }
 
-  // Publish the PSN the peer's responder must expect next and the failure streak.
+  // Publish, in every device's buffer, the PSN the peer's responder must expect next, the failure
+  // streak and the local port state of this path.
   const uint32_t publishedPsn = (hd->probeOutstanding || hd->reqQpBroken) ? hd->outstandingPsn : hd->nextPsn;
-  __atomic_store_n(&hd->buf[0], occlIbHealthEncodeWord(publishedPsn, hd->consecutiveFailures), __ATOMIC_RELAXED);
+  const uint64_t word = occlIbHealthEncodeWord(publishedPsn, hd->consecutiveFailures, portDown);
+  for (int e = 0; e < health->ndevs; e++) {
+    __atomic_store_n(&health->devs[e].buf[occlIbHealthPubWord(devIndex)], word, __ATOMIC_RELAXED);
+  }
 
   if (changed) {
     __atomic_add_fetch(&health->eventSeq, 1, __ATOMIC_RELEASE);
