@@ -229,6 +229,7 @@ change.
 | `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_TIMEOUT` | `14` | Transport timeout exponent of the health QPs (4.096 us x 2^value per try). |
 | `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_RETRY_CNT` | `3` | Transport retries of the health QPs. |
 | `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_FAILURES` | `3` | Consecutive failed probes that declare a path down; the same number of successes declares it up again. |
+| `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_DEADLINE_MS` | `250` | A probe not completed this long after it was posted counts as failed, and again every interval while it stays outstanding (0-60000; 0 counts only transport errors of the probe QP). Keep `DEADLINE_MS` + (`FAILURES` - 1) x `INTERVAL_MS` above the NIC's retransmission time (~0.47 s on ConnectX-8) so one lost packet cannot declare a path down. |
 | `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_MAX_FAILOVERS_PER_MIN` | `3` | Health-triggered failovers per device per minute; above it, detection falls back to the transport timeout. |
 | `OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS` | unset (`-1`) | Minimum time between rejoin attempts of a failed QP, and the minimum time a port must be active again after a link flap before its QPs rejoin. Unset or `<= 0` keeps the historical behavior (the probe delay). See [Rejoin timing](#rejoin-timing). |
 | `OCI_FRM_ENABLE` | `1` | Enable OCCL-NET CIM/FRM congestion-aware steering. |
@@ -370,12 +371,21 @@ connection every `..._INTERVAL_MS`. It declares a device's path down after
 its data QPs to the error state. It does so at the connection's next send,
 receive or test call, so a sender that is still waiting for a CTS switches
 paths before its next post. In-flight requests on those QPs are flushed into the
-regular failover and replay path. A failed probe takes
-(`..._RETRY_CNT` + 1) transport tries, so detection takes about
-`..._FAILURES` x (`..._RETRY_CNT` + 1) tries plus up to one interval,
-regardless of `NCCL_IB_TIMEOUT`. NICs enforce a minimum per-try ACK timeout:
-on ConnectX-8 (firmware 40.48) a try takes at least about 0.47 s for any
-`..._TIMEOUT` up to 16, so the defaults detect a black hole in about 5.6-6 s.
+regular failover and replay path.
+
+A probe counts as failed when it has not completed `..._DEADLINE_MS` after it
+was posted, and once more every interval while it stays outstanding. A
+transport error of the probe QP counts too, once per probe. Detection
+therefore takes about `..._DEADLINE_MS` + (`..._FAILURES` - 1) x
+`..._INTERVAL_MS`, plus up to one interval, regardless of `NCCL_IB_TIMEOUT` and
+of the probe QP's own retries: about 1.3-1.8 s with the defaults and
+0.65-0.85 s with a 200 ms interval. Probes use the connection's traffic class,
+so a late probe means that data on the same path is stalled too.
+
+With `..._DEADLINE_MS=0` only transport errors count, after
+(`..._RETRY_CNT` + 1) tries per probe. NICs enforce a minimum per-try ACK
+timeout: on ConnectX-8 (firmware 40.48) a try takes at least about 0.47 s for
+any `..._TIMEOUT` up to 16, so detection then takes about 5.6-6 s.
 
 Each side also publishes its view of every path of the connection (probe
 failure streak and local port state) in the buffer of every device, and each
