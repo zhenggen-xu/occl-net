@@ -293,6 +293,23 @@ print:
   return;
 }
 
+/**
+ * @brief Calls ibv_modify_qp() once, without the ETIMEDOUT retry loop of wrap_ibv_modify_qp().
+ * @note Used by background threads that must not block for tens of seconds while a RoCE path
+ * re-converges; the caller retries later.
+ */
+ncclResult_t occlIbvModifyQpOnce(struct ibv_qp* qp, struct ibv_qp_attr* attr, int attr_mask) {
+  CHECK_NOT_NULL(ibvSymbols, ibv_internal_modify_qp);
+  int ret = ibvSymbols.ibv_internal_modify_qp(qp, attr, attr_mask);
+  if (ret != 0) {
+    char qpMsg[1024];
+    ibvModifyQpLog(qp, attr->qp_state, attr, attr_mask, qpMsg, sizeof(qpMsg));
+    INFO(NCCL_NET, "Call to ibv_modify_qp failed with %d %s, %s", ret, strerror(ret), qpMsg);
+    return ncclSystemError;
+  }
+  return ncclSuccess;
+}
+
 ncclResult_t wrap_ibv_modify_qp(struct ibv_qp* qp, struct ibv_qp_attr* attr, int attr_mask) {
   char qpMsg[1024];
   int ret = 0, attempts = 0;

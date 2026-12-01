@@ -1129,8 +1129,10 @@ TEST(NetIbCommonTest, AsyncThreadRecordsPortActiveTime) {
   ibv_async_event portError = {};
   portError.event_type = IBV_EVENT_PORT_ERR;
   queuedAsyncEvents.push_back(portError);
+  const uint64_t beforeErrNs = clockNano();
   EXPECT_EQ(ncclIbAsyncThreadMain(&device), nullptr);
   EXPECT_EQ(device.portActiveNs, 0u);
+  EXPECT_GE(device.portErrNs, beforeErrNs) << "A port-error event must record its time for health probing";
 
   ResetAsyncEventTestState();
   ibv_async_event portActive = {};

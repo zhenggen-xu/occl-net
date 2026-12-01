@@ -8,6 +8,8 @@
 
 
 #include "test_net_ib_state.h"
+#include "occl_health_probe.h"
+#include "p2p_resiliency.h"
 
 #include <gtest/gtest.h>
 
@@ -815,6 +817,26 @@ ncclResult_t ncclIbRtsQp(struct ibv_qp* qp) {
   fakes.rtsQp = qp;
   return fakes.rtsQpResult;
 }
+
+// Health-probe module doubles: p2p_resiliency.cc only creates, connects and
+// destroys health state through these entry points; the module itself is
+// covered by occl_health_probe_test.cc.
+int testHealthMaxFailoversPerMinute = 3;
+ncclResult_t occlIbHealthCreate(struct ncclIbResiliency* resCtx, struct ncclIbResiliencyInfo* localInfo) {
+  (void)resCtx;
+  (void)localInfo;
+  return ncclSuccess;
+}
+ncclResult_t occlIbHealthConnect(struct ncclIbResiliency* resCtx, struct ncclIbConnectionMetadata* remInfo) {
+  (void)resCtx;
+  (void)remInfo;
+  return ncclSuccess;
+}
+ncclResult_t occlIbHealthDestroy(struct ncclIbResiliency* resCtx) {
+  if (resCtx != nullptr) resCtx->health = nullptr;
+  return ncclSuccess;
+}
+int occlIbHealthMaxFailoversPerMinute() { return testHealthMaxFailoversPerMinute; }
 
 /**
  * @brief Compiles p2p_resiliency.cc with parameter loading and allocation redirected to fake
@@ -2115,6 +2137,30 @@ TEST_F(NetIbResiliencyTest, QpRejoinDelayAndLinkUpSettle) {
   EXPECT_STREQ(fakes.rejoinStages, "RIETS");
   EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateLocalReady);
   ResetFakes();
+}
+
+/**
+ * @brief Verifies that rejoin waits while health probes report the device DOWN.
+ */
+TEST_F(NetIbResiliencyTest, QpRejoinWaitsForHealthyPath) {
+  auto recvComm = std::make_unique<ncclIbRecvComm>();
+  ncclIbResiliency ctx = {};
+  ResetRejoinScenario(recvComm.get(), &ctx, false);
+  occlIbHealth health = {};
+  health.ndevs = 1;
+  health.devs[0].state = OCCL_IB_HEALTH_DOWN;
+  ctx.health = &health;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_STREQ(fakes.rejoinStages, "");
+  EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateFailed);
+  EXPECT_EQ(ctx.qpInfo[0].failCount, 0);
+
+  health.devs[0].state = OCCL_IB_HEALTH_UP;
+  ctx.qpInfo[0].lastAttemptNs = 0;
+  ASSERT_EQ(ncclIbResiliencyTryRejoinSingleQp(&ctx, 0), ncclSuccess);
+  EXPECT_STREQ(fakes.rejoinStages, "RIETS");
+  EXPECT_EQ(ctx.qpInfo[0].state, ncclIbResiliencyQpStateLocalReady);
+  ctx.health = nullptr;
 }
 
 /**
@@ -3876,6 +3922,72 @@ struct ForcedPathResiliencyFixture : public ::testing::Test {
 };
 
 }  // namespace
+
+/**
+ * @brief Verifies that a health DOWN event forces failover of the device and flushes its QPs.
+ */
+TEST_F(ForcedPathResiliencyFixture, HealthDownForcesFailoverAndFlush) {
+  occlIbHealth health = {};
+  health.ndevs = 2;
+  ctx.health = &health;
+  testHealthMaxFailoversPerMinute = 3;
+
+  // No pending event: nothing happens.
+  ASSERT_EQ(occlIbResiliencyHealthApply(&ctx), ncclSuccess);
+  EXPECT_EQ(fakes.modifyQpCalls, 0);
+
+  // Device 0 (the primary path of both lanes) is reported DOWN.
+  health.devs[0].state = OCCL_IB_HEALTH_DOWN;
+  health.eventSeq = 1;
+  ASSERT_EQ(occlIbResiliencyHealthApply(&ctx), ncclSuccess);
+  EXPECT_EQ(health.appliedSeq, 1u);
+  EXPECT_EQ(ctx.devs[0].state, ncclIbResiliencyDevStateError);
+  EXPECT_EQ(ctx.devs[1].state, ncclIbResiliencyDevStateOk);
+  EXPECT_EQ(fakes.modifyQpCalls, 2);  // both QPs on device 0
+  EXPECT_EQ(fakes.modifiedQpState, IBV_QPS_ERR);
+  for (int lane = 0; lane < base.nqps; lane++) EXPECT_EQ(base.activeQps[lane]->devIndex, 1);
+  EXPECT_TRUE(ctx.inProgress);
+
+  // A repeated event for an already failed device does nothing more.
+  health.eventSeq = 2;
+  ASSERT_EQ(occlIbResiliencyHealthApply(&ctx), ncclSuccess);
+  EXPECT_EQ(fakes.modifyQpCalls, 2);
+  ctx.health = nullptr;
+}
+
+/**
+ * @brief Verifies the all-devices-down guard and the per-minute rate cap.
+ */
+TEST_F(ForcedPathResiliencyFixture, HealthFailoverSafeguards) {
+  occlIbHealth health = {};
+  health.ndevs = 2;
+  ctx.health = &health;
+
+  // Every device DOWN (congestion or a remote problem): no forced failover.
+  health.devs[0].state = OCCL_IB_HEALTH_DOWN;
+  health.devs[1].state = OCCL_IB_HEALTH_DOWN;
+  health.eventSeq = 1;
+  ASSERT_EQ(occlIbResiliencyHealthApply(&ctx), ncclSuccess);
+  EXPECT_EQ(fakes.modifyQpCalls, 0);
+  EXPECT_EQ(ctx.devs[0].state, ncclIbResiliencyDevStateOk);
+  EXPECT_EQ(ctx.devs[1].state, ncclIbResiliencyDevStateOk);
+
+  // Rate cap: with a limit of 1 per minute, a second DOWN event for the same
+  // device within the minute leaves detection to the transport timeout.
+  testHealthMaxFailoversPerMinute = 1;
+  health.devs[1].state = OCCL_IB_HEALTH_UP;
+  health.eventSeq = 2;
+  ASSERT_EQ(occlIbResiliencyHealthApply(&ctx), ncclSuccess);
+  EXPECT_EQ(fakes.modifyQpCalls, 2);
+  ctx.devs[0].state = ncclIbResiliencyDevStateOk;  // as if rejoined
+  health.eventSeq = 3;
+  ASSERT_EQ(occlIbResiliencyHealthApply(&ctx), ncclSuccess);
+  EXPECT_EQ(fakes.modifyQpCalls, 2);
+  EXPECT_EQ(ctx.devs[0].state, ncclIbResiliencyDevStateOk);
+  EXPECT_TRUE(health.devs[0].rateLimitLogged);
+  testHealthMaxFailoversPerMinute = 3;
+  ctx.health = nullptr;
+}
 
 /**
  * @brief Verifies direct device setup uses the peer-matched probing width.

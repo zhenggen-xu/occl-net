@@ -16,6 +16,7 @@
 #include "common.h"
 #include "compiler.h"
 #include "p2p_resiliency.h"
+#include "occl_health_probe.h"
 
 enum ncclIbRequestMatchingScheme {
   BY_INDEX=0,
@@ -1876,7 +1877,8 @@ static ncclResult_t ibTestBaseline(void* request, int* done, int* sizes) {
   struct ncclIbSendComm* frmComm =
       (r != NULL && r->base != NULL && r->base->isSend) ? (struct ncclIbSendComm*)r->base : NULL;
 
-  if (r->base->resiliency && r->base->resiliency->inProgress) {
+  if (r->base->resiliency &&
+      (r->base->resiliency->inProgress || occlIbHealthEventPending(r->base->resiliency->health))) {
     NCCLCHECK(ncclIbResiliencyProgress(r->base->resiliency));
   }
 
