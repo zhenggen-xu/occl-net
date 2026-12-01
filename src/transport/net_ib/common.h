@@ -129,6 +129,11 @@ struct alignas(64) ncclIbDev {
       int dataDirect;
     } mlx5;
   } capsProvider;
+  // clockNano() of the last IBV_EVENT_PORT_ACTIVE on this port, 0 if none.
+  // Written by the device async-event thread and read by proxy progress
+  // threads during QP rejoin. It is a standalone timestamp, so relaxed atomics
+  // are sufficient. Lives as long as the device entry.
+  uint64_t portActiveNs = 0;
 };
 
 #define MAX_IB_DEVS  32
