@@ -46,6 +46,7 @@ HealthFakes fakes;
 struct ibv_context fakeContext = {};
 struct ibv_cq fakeCq = {};
 struct ibv_qp fakeReqQp = {};
+struct ibv_qp fakeReqQp2 = {};
 struct ibv_qp fakeRespQp = {};
 struct ibv_mr fakeMr = {};
 int64_t healthParamEnable = 1;
@@ -211,6 +212,7 @@ struct HealthPollTest : public ::testing::Test {
     healthParamEnable = 1;
     memset(&health, 0, sizeof(health));
     memset(buf, 0, sizeof(buf));
+    memset(buf2, 0, sizeof(buf2));
     memset(&fakeContext, 0, sizeof(fakeContext));
     fakeContext.ops.post_send = FakePostSend;
     fakeContext.ops.poll_cq = FakePollCq;
@@ -238,6 +240,46 @@ struct HealthPollTest : public ::testing::Test {
     memset(blocked, 0, sizeof(blocked));
   }
 
+  /** @brief Adds a second connected device (ncclIbDevs[1]) with its own probe buffer. */
+  void AddSecondDevice() {
+    fakeReqQp2.context = &fakeContext;
+    ncclIbDevs[1].context = &fakeContext;
+    ncclIbDevs[1].portNum = 1;
+    ncclIbDevs[1].portActiveNs = 0;
+    ncclIbDevs[1].portErrNs = 0;
+    health.ndevs = 2;
+    struct occlIbHealthDev* hd = &health.devs[1];
+    *hd = health.devs[0];
+    hd->reqQp = &fakeReqQp2;
+    hd->buf = buf2;
+    hd->ibDevN = 1;
+    hd->remTargetAddr = 0x2000;
+  }
+
+  /** @brief Queues a completion for the probe outstanding on device @p d. */
+  void QueueFor(int d, enum ibv_wc_status status) {
+    QueueProbeCompletion(status);
+    fakes.completions[0].wr_id = health.devs[d].probeWrId;
+  }
+
+  /** @brief Polls device @p d after advancing time by one interval, completing its probe with @p status first. */
+  bool StepDev(int d, enum ibv_wc_status status) {
+    QueueFor(d, status);
+    now += occlIbHealthIntervalNs();
+    return occlIbHealthPollDev(&health, d, now, blocked);
+  }
+
+  /** @brief Arms both devices: each posts a probe and sees it succeed. */
+  void ArmBothDevices() {
+    Step();
+    CompleteProbe(IBV_WC_SUCCESS);
+    now += 1;
+    occlIbHealthPollDev(&health, 1, now, blocked);
+    StepDev(1, IBV_WC_SUCCESS);
+    ASSERT_TRUE(health.devs[0].armed);
+    ASSERT_TRUE(health.devs[1].armed);
+  }
+
   /** @brief Advances time by one probe interval and polls the device once. */
   bool Step() {
     now += occlIbHealthIntervalNs();
@@ -246,12 +288,13 @@ struct HealthPollTest : public ::testing::Test {
 
   /** @brief Completes the outstanding probe with @p status at the next step. */
   bool CompleteProbe(enum ibv_wc_status status) {
-    QueueProbeCompletion(status);
+    QueueFor(0, status);
     return Step();
   }
 
   struct occlIbHealth health;
   uint64_t buf[OCCL_IB_HEALTH_BUF_WORDS] = {};
+  uint64_t buf2[OCCL_IB_HEALTH_BUF_WORDS] = {};
   uint64_t blocked[MAX_IB_DEVS] = {};
   uint64_t now = 0;
 };
@@ -311,6 +354,8 @@ TEST_F(HealthPollTest, PostsProbesAtTheInterval) {
   EXPECT_EQ(fakes.lastWr.wr.rdma.remote_addr, 0x1000u);
   EXPECT_EQ(fakes.lastWr.wr.rdma.rkey, 0x22u);
   EXPECT_EQ(fakes.lastSge.lkey, 0x11u);
+  EXPECT_EQ(fakes.lastSge.addr, (uint64_t)&buf[occlIbHealthPeerWord(0)]);
+  EXPECT_EQ(fakes.lastSge.length, sizeof(uint64_t));  // the peer's view of the single path
   EXPECT_TRUE(health.devs[0].probeOutstanding);
 
   // No second probe while one is outstanding.
@@ -422,13 +467,87 @@ TEST_F(HealthPollTest, PublishesPsnAndFailureStreak) {
   EXPECT_EQ(occlIbHealthWordPsn(buf[0]), 1u);  // retried at the same PSN
   EXPECT_EQ(occlIbHealthWordFailures(buf[0]), 1);
   EXPECT_EQ(occlIbHealthEncodeWord(5, 300) >> OCCL_IB_HEALTH_WORD_FAIL_SHIFT & 0xff, 255u);
+  EXPECT_FALSE(occlIbHealthWordPortDown(buf[0]));
+}
+
+/** @brief Verifies that every path's word is published in every device's buffer and probes read the whole view. */
+TEST_F(HealthPollTest, PublishesEveryPathInEveryDeviceBuffer) {
+  AddSecondDevice();
+  Step();
+  EXPECT_EQ(fakes.lastSge.addr, (uint64_t)&buf[occlIbHealthPeerWord(0)]);
+  EXPECT_EQ(fakes.lastSge.length, 2 * sizeof(uint64_t));
+  EXPECT_TRUE(occlIbHealthWordValid(buf[occlIbHealthPubWord(0)]));
+  EXPECT_EQ(buf2[occlIbHealthPubWord(0)], buf[occlIbHealthPubWord(0)]);
+
+  // A local port-down of path 1 is published, with the port-down bit, through both devices.
+  ncclIbDevs[1].portErrNs = now;
+  now += 1;
+  occlIbHealthPollDev(&health, 1, now, blocked);
+  EXPECT_TRUE(occlIbHealthWordPortDown(buf[occlIbHealthPubWord(1)]));
+  EXPECT_TRUE(occlIbHealthWordPortDown(buf2[occlIbHealthPubWord(1)]));
+  EXPECT_FALSE(occlIbHealthWordPortDown(buf[occlIbHealthPubWord(0)]));
+}
+
+/** @brief Verifies that the peer's port-down report, read on a healthy device, takes the other path DOWN at once. */
+TEST_F(HealthPollTest, PeerReportedPortDownTakesPathDown) {
+  AddSecondDevice();
+  ArmBothDevices();
+  const uint32_t seq = health.eventSeq;
+
+  // Device 0's probe reads the peer's view: its port of path 1 is down.
+  buf[occlIbHealthPeerWord(1)] = occlIbHealthEncodeWord(0, 0, true);
+  EXPECT_FALSE(CompleteProbe(IBV_WC_SUCCESS));  // device 0 itself is unchanged
+  EXPECT_TRUE(occlIbHealthIsDown(&health.devs[1]));
+  EXPECT_FALSE(occlIbHealthIsDown(&health.devs[0]));
+  EXPECT_EQ(health.eventSeq, seq + 1);
+
+  // Path 1's own successes do not bring it back while the peer still reports it down.
+  for (int i = 0; i < 4; i++) EXPECT_FALSE(StepDev(1, IBV_WC_SUCCESS));
+  EXPECT_TRUE(occlIbHealthIsDown(&health.devs[1]));
+
+  // Once the peer's report clears, the next read brings path 1 UP (own successes already counted).
+  buf[occlIbHealthPeerWord(1)] = occlIbHealthEncodeWord(0, 0, false);
+  CompleteProbe(IBV_WC_SUCCESS);
+  EXPECT_FALSE(occlIbHealthIsDown(&health.devs[1]));
+  EXPECT_EQ(health.eventSeq, seq + 2);
+}
+
+/** @brief Verifies that the peer's failing probes take a path DOWN only at the failure threshold. */
+TEST_F(HealthPollTest, PeerProbeFailuresTakePathDownAtThreshold) {
+  AddSecondDevice();
+  ArmBothDevices();
+  buf[occlIbHealthPeerWord(1)] = occlIbHealthEncodeWord(7, 2);
+  CompleteProbe(IBV_WC_SUCCESS);
+  EXPECT_FALSE(occlIbHealthIsDown(&health.devs[1]));
+  buf[occlIbHealthPeerWord(1)] = occlIbHealthEncodeWord(7, 3);
+  CompleteProbe(IBV_WC_SUCCESS);
+  EXPECT_TRUE(occlIbHealthIsDown(&health.devs[1]));
+
+  // The peer's own successes reset its streak; path 1 comes back once its own probes have succeeded.
+  buf[occlIbHealthPeerWord(1)] = occlIbHealthEncodeWord(8, 0);
+  CompleteProbe(IBV_WC_SUCCESS);
+  EXPECT_TRUE(occlIbHealthIsDown(&health.devs[1]));  // path 1 has only 1 own success so far
+  EXPECT_FALSE(StepDev(1, IBV_WC_SUCCESS));
+  EXPECT_TRUE(StepDev(1, IBV_WC_SUCCESS));
+  EXPECT_FALSE(occlIbHealthIsDown(&health.devs[1]));
+}
+
+/** @brief Verifies that the peer's report never takes down a path whose own probes never succeeded. */
+TEST_F(HealthPollTest, PeerReportIgnoredForPathNeverArmed) {
+  AddSecondDevice();
+  Step();
+  buf[occlIbHealthPeerWord(1)] = occlIbHealthEncodeWord(0, 9, true);
+  CompleteProbe(IBV_WC_SUCCESS);
+  EXPECT_FALSE(health.devs[1].armed);
+  EXPECT_FALSE(occlIbHealthIsDown(&health.devs[1]));
+  EXPECT_EQ(health.eventSeq, 0u);
 }
 
 /** @brief Verifies that the local responder is rebuilt after a local link flap when only the peer's probes fail. */
 TEST_F(HealthPollTest, RebuildsResponderAfterLocalFlapForFailingPeer) {
   Step();
   // Without a local port flap, a failing peer (e.g. both sides in a black hole) never triggers a rebuild.
-  buf[1] = occlIbHealthEncodeWord(41, 3);
+  buf[occlIbHealthPeerWord(0)] = occlIbHealthEncodeWord(41, 3);
   CompleteProbe(IBV_WC_SUCCESS);
   EXPECT_EQ(health.devs[0].respRebuilds, 0);
 
@@ -442,7 +561,7 @@ TEST_F(HealthPollTest, RebuildsResponderAfterLocalFlapForFailingPeer) {
   EXPECT_EQ(fakes.lastModifyQp, &fakeRespQp);
 
   // Backed off: no second rebuild within 2 s even if the peer still fails.
-  buf[1] = occlIbHealthEncodeWord(41, 4);
+  buf[occlIbHealthPeerWord(0)] = occlIbHealthEncodeWord(41, 4);
   CompleteProbe(IBV_WC_SUCCESS);
   EXPECT_EQ(health.devs[0].respRebuilds, 1);
   now += OCCL_IB_HEALTH_RESPONDER_REBUILD_BACKOFF_NS;
@@ -457,11 +576,11 @@ TEST_F(HealthPollTest, RebuildsResponderAfterLocalFlapForFailingPeer) {
   EXPECT_EQ(health.devs[0].respRebuilds, 3);
 
   // Once the peer reaches us again the episode closes; a later failing streak needs a new flap.
-  buf[1] = occlIbHealthEncodeWord(50, 0);
+  buf[occlIbHealthPeerWord(0)] = occlIbHealthEncodeWord(50, 0);
   CompleteProbe(IBV_WC_SUCCESS);
   EXPECT_EQ(health.devs[0].respPortActiveNs, ncclIbDevs[0].portActiveNs);
   EXPECT_EQ(health.devs[0].respRebuildAttempts, 0);
-  buf[1] = occlIbHealthEncodeWord(51, 5);
+  buf[occlIbHealthPeerWord(0)] = occlIbHealthEncodeWord(51, 5);
   now += OCCL_IB_HEALTH_RESPONDER_REBUILD_BACKOFF_NS;
   CompleteProbe(IBV_WC_SUCCESS);
   EXPECT_EQ(health.devs[0].respRebuilds, 3);
@@ -497,4 +616,16 @@ TEST(OcclIbHealthConnectTest, DisabledOrPeerWithoutHealthQps) {
   EXPECT_EQ(occlIbHealthConnect(&ctx, &remote), ncclSuccess);
   EXPECT_EQ(ctx.health, nullptr);
   EXPECT_EQ(occlIbHealthDestroy(&ctx), ncclSuccess);
+
+  // A peer with health QPs but another probe-buffer format disables probing as well.
+  ctx.health = (struct occlIbHealth*)std::calloc(1, sizeof(struct occlIbHealth));
+  ctx.health->ndevs = 2;
+  for (int d = 0; d < 2; d++) {
+    remote.resiliencyInfo.healthReqQpn[d] = 10 + d;
+    remote.resiliencyInfo.healthRespQpn[d] = 20 + d;
+    remote.resiliencyInfo.healthTargetRkey[d] = 30 + d;
+  }
+  remote.resiliencyInfo.healthFormat = 0;
+  EXPECT_EQ(occlIbHealthConnect(&ctx, &remote), ncclSuccess);
+  EXPECT_EQ(ctx.health, nullptr);
 }
