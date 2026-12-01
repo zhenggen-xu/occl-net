@@ -1237,6 +1237,23 @@ ncclResult_t ncclIbMultiSend(struct ncclIbSendComm* comm, int slot) {
   return ibFrmMultiSendCore<false>(comm, slot, false);
 }
 
+/**
+ * @brief Applies a health-probe state change that the health thread published but this
+ * communicator has not applied yet.
+ *
+ * ncclIbTest applies pending changes, but a sender waiting for a CTS or a receiver about to post
+ * one has no request to test. Without this check its next post would still use a path that the
+ * probes already declared down.
+ * @param[in,out] base Communicator about to post work.
+ * @return ncclSuccess, or the error of the forced failover.
+ * @note Runs on the proxy progress thread that owns @p base. One atomic load when nothing is pending.
+ */
+static inline ncclResult_t occlIbHealthApplyPending(struct ncclIbNetCommBase* base) {
+  struct ncclIbResiliency* resCtx = base->resiliency;
+  if (resCtx == NULL || !occlIbHealthEventPending(resCtx->health)) return ncclSuccess;
+  return occlIbResiliencyHealthApply(resCtx);
+}
+
 ncclResult_t ncclIbIsend(void* sendComm, void* data, size_t size, int tag, void* mhandle, void* phandle, void** request) {
   struct ncclIbSendComm* comm = (struct ncclIbSendComm*)sendComm;
   if (comm->base.ready == 0) {
@@ -1245,6 +1262,7 @@ ncclResult_t ncclIbIsend(void* sendComm, void* data, size_t size, int tag, void*
     return ncclInternalError;
   }
   NCCLCHECK(ncclIbStatsCheckFatalCount(&comm->base.stats,__func__));
+  NCCLCHECK(occlIbHealthApplyPending(&comm->base));
 
   struct ncclIbMrHandle* mhandleWrapper = (struct ncclIbMrHandle*) mhandle;
 
@@ -1409,6 +1427,7 @@ ncclResult_t ncclIbIrecv(void* recvComm, int n, void** data, size_t* sizes, int*
   }
   if (n > NCCL_NET_IB_MAX_RECVS) return ncclInternalError;
   NCCLCHECK(ncclIbStatsCheckFatalCount(&comm->base.stats,__func__));
+  NCCLCHECK(occlIbHealthApplyPending(&comm->base));
 
   struct ncclIbRequest* req;
   NCCLCHECK(ncclIbGetRequest(&comm->base, &req));
