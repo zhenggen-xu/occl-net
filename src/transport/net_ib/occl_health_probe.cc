@@ -37,6 +37,7 @@ OCCL_IB_HEALTH_PARAM(occlIbHealthTimeoutParam, "OCCL_NET_IB_RESILIENCY_HEALTH_PR
 OCCL_IB_HEALTH_PARAM(occlIbHealthRetryCntParam, "OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_RETRY_CNT", 3)
 OCCL_IB_HEALTH_PARAM(occlIbHealthFailuresParam, "OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_FAILURES", 3)
 OCCL_IB_HEALTH_PARAM(occlIbHealthMaxFailoversParam, "OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_MAX_FAILOVERS_PER_MIN", 3)
+OCCL_IB_HEALTH_PARAM(occlIbHealthDeadlineMsParam, "OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_DEADLINE_MS", 250)
 
 constexpr uint64_t OCCL_IB_HEALTH_MSEC_TO_NSEC = 1000000ULL;
 // A probe whose completion never arrives (e.g. CQ lost) is treated as failed after this long.
@@ -54,6 +55,11 @@ int occlIbHealthMaxFailoversPerMinute() {
 
 static uint64_t occlIbHealthIntervalNs() {
   return (uint64_t)std::min<int64_t>(std::max<int64_t>(occlIbHealthIntervalMsParam(), 50), 60000) * OCCL_IB_HEALTH_MSEC_TO_NSEC;
+}
+
+/** @brief Returns the probe deadline in nanoseconds, or 0 when only transport errors count as failures. */
+static uint64_t occlIbHealthDeadlineNs() {
+  return (uint64_t)std::min<int64_t>(std::max<int64_t>(occlIbHealthDeadlineMsParam(), 0), 60000) * OCCL_IB_HEALTH_MSEC_TO_NSEC;
 }
 
 static int occlIbHealthThreshold() {
@@ -244,8 +250,9 @@ ncclResult_t occlIbHealthConnect(struct ncclIbResiliency* resCtx, struct ncclIbC
     NCCLCHECK(ncclIbRtsQp(hd->respQp));
   }
   occlIbHealthRegister(health);
-  INFO(NCCL_NET, "NET/IB: %s: Health probes enabled on comm %p (%d devices, interval %lu ms, %d failures to declare a path down).",
-       __func__, base, health->ndevs, (unsigned long)(occlIbHealthIntervalNs() / OCCL_IB_HEALTH_MSEC_TO_NSEC), occlIbHealthThreshold());
+  INFO(NCCL_NET, "NET/IB: %s: Health probes enabled on comm %p (%d devices, interval %lu ms, deadline %lu ms, %d failures to declare a path down).",
+       __func__, base, health->ndevs, (unsigned long)(occlIbHealthIntervalNs() / OCCL_IB_HEALTH_MSEC_TO_NSEC),
+       (unsigned long)(occlIbHealthDeadlineNs() / OCCL_IB_HEALTH_MSEC_TO_NSEC), occlIbHealthThreshold());
   return ncclSuccess;
 }
 
@@ -320,12 +327,36 @@ static ncclResult_t occlIbHealthRebuildRequester(struct occlIbHealthDev* hd) {
   return ncclSuccess;
 }
 
-/** @brief Marks the outstanding probe failed and the requester QP for rebuild. */
+/**
+ * @brief Marks the outstanding probe failed and the requester QP for rebuild.
+ * @note A probe that already counted deadline misses is not counted again.
+ */
 static bool occlIbHealthFailProbe(struct occlIbHealthDev* hd) {
   hd->probeOutstanding = false;
   hd->reqQpBroken = true;
   hd->nextPsn = hd->outstandingPsn;
-  return occlIbHealthRecordProbe(hd, false, occlIbHealthThreshold());
+  const bool counted = hd->probeMisses > 0;
+  hd->probeMisses = 0;
+  return counted ? false : occlIbHealthRecordProbe(hd, false, occlIbHealthThreshold());
+}
+
+/**
+ * @brief Counts deadline misses of the outstanding probe: one when it is
+ * OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_DEADLINE_MS old, then one per interval.
+ *
+ * The probe stays posted: a late success still resets the failure streak, and a
+ * transport error later only triggers the requester rebuild.
+ */
+static bool occlIbHealthCountMisses(struct occlIbHealthDev* hd, uint64_t now) {
+  const uint64_t deadlineNs = occlIbHealthDeadlineNs();
+  if (deadlineNs == 0 || !hd->probeOutstanding || now < hd->probePostNs + deadlineNs) return false;
+  const uint64_t due = 1 + (now - hd->probePostNs - deadlineNs) / occlIbHealthIntervalNs();
+  bool changed = false;
+  while ((uint64_t)hd->probeMisses < due && hd->probeMisses < 255) {
+    hd->probeMisses++;
+    changed |= occlIbHealthRecordProbe(hd, false, occlIbHealthThreshold());
+  }
+  return changed;
 }
 
 /**
@@ -372,6 +403,7 @@ bool occlIbHealthPollDev(struct occlIbHealth* health, int devIndex, uint64_t now
         if (!hd->probeOutstanding || wcs[i].wr_id != hd->probeWrId) continue;  // stale completion
         if (wcs[i].status == IBV_WC_SUCCESS) {
           hd->probeOutstanding = false;
+          hd->probeMisses = 0;
           // The peer's view first, so a success cannot declare this path UP while the peer still
           // reports it down.
           (void)occlIbHealthApplyPeerView(health, devIndex);
@@ -405,6 +437,7 @@ bool occlIbHealthPollDev(struct occlIbHealth* health, int devIndex, uint64_t now
       }
     }
     if (hd->probeOutstanding && now - hd->probePostNs > OCCL_IB_HEALTH_STUCK_PROBE_NS) changed |= occlIbHealthFailProbe(hd);
+    changed |= occlIbHealthCountMisses(hd, now);
   }
 
   const ncclIbDev* ibDev = &ncclIbDevs[hd->ibDevN];
@@ -442,6 +475,7 @@ bool occlIbHealthPollDev(struct occlIbHealth* health, int devIndex, uint64_t now
     if (wrap_ibv_post_send(hd->reqQp, &wr, &badWr) == ncclSuccess) {
       hd->probeWrId = wr.wr_id;
       hd->probePostNs = now;
+      hd->probeMisses = 0;
       hd->probeOutstanding = true;
       hd->nextPsn = (hd->nextPsn + 1) & OCCL_IB_HEALTH_PSN_MASK;
     } else {
