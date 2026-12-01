@@ -49,6 +49,7 @@ struct P2pFakeState {
   int pollError;
   int pollCalls;
   int resiliencyProgressCalls;
+  int healthApplyCalls;
   int resiliencyCompletionCalls;
   int resiliencySendCompleteCalls;
   int resiliencyErrorCalls;
@@ -783,6 +784,18 @@ ncclProfilerCallback_t ncclProfilerFunction = occlTestProfilerCallback;
 #undef ibvWcOpcodeStr
 #undef ibvWcStatusStr
 #undef WARN
+
+/**
+ * @brief Records one fake health-event application and marks the pending event applied.
+ * @param[in,out] resiliency Valid resiliency context whose health state is non-NULL.
+ * @return ncclSuccess.
+ * @note Side effects: Increments the fake health-apply counter.
+ */
+ncclResult_t occlIbResiliencyHealthApply(struct ncclIbResiliency* resiliency) {
+  g_fake.healthApplyCalls++;
+  resiliency->health->appliedSeq = resiliency->health->eventSeq;
+  return ncclSuccess;
+}
 
 /**
  * @brief Verifies two p2p accessors retain their keys, defaults, and configured values.
@@ -2420,6 +2433,61 @@ TEST(P2pTransferTest, SendEntryPoint) {
   request = reinterpret_cast<void*>(0x1);
   EXPECT_EQ(ncclIbIsend(&comm, nullptr, 0, 9, &memory, nullptr, &request), ncclInternalError);
   EXPECT_EQ(request, nullptr);
+}
+
+/**
+ * @brief Verifies that send and receive posts apply a pending health-probe event first, even when
+ * there is no request to test.
+ * @note Side effects: Mutates local send and receive fixtures and process-local fake records.
+ */
+TEST(P2pTransferTest, PostEntryPointsApplyPendingHealthEvent) {
+  ResetFakes();
+  ibv_context context = {};
+  ibv_qp verbsQp = {};
+  ibv_cq cq = {};
+  InitFakeVerbs(&context, &verbsQp, &cq, 42);
+  ncclIbSendComm sendComm = {};
+  InitSendPath(&sendComm, &verbsQp, &cq);
+  ibv_mr mr = {};
+  ncclIbMrHandle memory = {};
+  memory.mrs[0] = &mr;
+  void* request = reinterpret_cast<void*>(0x1);
+
+  // Without resiliency or without a pending event the posts never call into the health module.
+  EXPECT_EQ(ncclIbIsend(&sendComm, reinterpret_cast<void*>(0x1000), 512, 9, &memory, nullptr, &request), ncclSuccess);
+  occlIbHealth health = {};
+  ncclIbResiliency resiliency = {};
+  resiliency.health = &health;
+  sendComm.base.resiliency = &resiliency;
+  EXPECT_EQ(ncclIbIsend(&sendComm, reinterpret_cast<void*>(0x1000), 512, 9, &memory, nullptr, &request), ncclSuccess);
+  EXPECT_EQ(g_fake.healthApplyCalls, 0);
+
+  // A sender still waiting for its CTS applies the event before returning without a request.
+  health.eventSeq = 1;
+  EXPECT_EQ(ncclIbIsend(&sendComm, reinterpret_cast<void*>(0x1000), 512, 9, &memory, nullptr, &request), ncclSuccess);
+  EXPECT_EQ(request, nullptr);
+  EXPECT_EQ(g_fake.healthApplyCalls, 1);
+  EXPECT_EQ(health.appliedSeq, 1u);
+  EXPECT_EQ(ncclIbIsend(&sendComm, reinterpret_cast<void*>(0x1000), 512, 9, &memory, nullptr, &request), ncclSuccess);
+  EXPECT_EQ(g_fake.healthApplyCalls, 1) << "An applied event must not be applied again";
+
+  // A receiver applies the event before posting its CTS.
+  ncclIbRecvComm recvComm = {};
+  InitRecvPath(&recvComm, &verbsQp, &cq);
+  recvComm.remCtsFifo.addr = 0x4000;
+  recvComm.base.remDevs[0].rkey = 44;
+  recvComm.devs[0].sge.lkey = 45;
+  recvComm.base.resiliency = &resiliency;
+  health.eventSeq = 2;
+  void* data[1] = {reinterpret_cast<void*>(0x5000)};
+  size_t sizes[1] = {64};
+  int tags[1] = {7};
+  void* memories[1] = {&memory};
+  const int postsBefore = g_fake.postSendCalls;
+  ASSERT_EQ(ncclIbIrecv(&recvComm, 1, data, sizes, tags, memories, nullptr, &request), ncclSuccess);
+  EXPECT_EQ(g_fake.healthApplyCalls, 2);
+  EXPECT_EQ(health.appliedSeq, 2u);
+  EXPECT_GT(g_fake.postSendCalls, postsBefore) << "The CTS must still be posted after the event is applied";
 }
 
 /**

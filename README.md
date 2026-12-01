@@ -366,7 +366,9 @@ A background thread (`OCCL IbHealth`) probes every device of every
 connection every `..._INTERVAL_MS`. It declares a device's path down after
 `..._FAILURES` consecutive failed probes, or immediately on a local
 `IBV_EVENT_PORT_ERR`. The progress path then marks the device failed and moves
-its data QPs to the error state. Their in-flight requests are flushed into the
+its data QPs to the error state. It does so at the connection's next send,
+receive or test call, so a sender that is still waiting for a CTS switches
+paths before its next post. In-flight requests on those QPs are flushed into the
 regular failover and replay path, so detection takes about 1-2 s regardless of
 `NCCL_IB_TIMEOUT`. A failed QP rejoins (fails back) only after the probes see
 the path working again, so a black-holed path is not reused.
