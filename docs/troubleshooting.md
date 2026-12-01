@@ -92,6 +92,7 @@ hardware support procedures.
 | CQE/QP fatal event | `async fatal event on QP`, `Got CQE with error`, peer/vendor/HCA fields. | 2, then 7 |
 | Failover loop or permanent failure | Failed QP, replacement QP, probe/rejoin retry budget, permanent-error records. | 2 |
 | Rejoin stalls | `Local port is not active`, `Locally rebuilt QP`, `Waiting for peer-ready`, peer-ready backoff. | 2, then 7 |
+| RoCE rejoin fails after a link flap | `Local GID index moved` (expected: the RoCE GID was re-added at a new GID-table index and rejoin followed it) or `Resolved GID index ... no longer holds the connected GID` (the local GID value changed; the QP stays on its failover path). | 7 |
 | Throughput regression or imbalance | FRM placement/latency output, per-QP skew, rail selection. | 1, then 3–5 |
 | ECE-related connection or rejoin issue | ECE configuration or cached-ECE rejoin records. | 6 |
 
