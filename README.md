@@ -224,6 +224,12 @@ change.
 | `NCCL_IB_RESILIENCY_PORT_FAILOVER` | `1` | Enable QP/device failover and QP rejoin. |
 | `NCCL_IB_RESILIENCY_PORT_FAILOVER_MAX_ATTEMPTS` | `1` | Maximum failed-request probe attempts. |
 | `NCCL_IB_RESILIENCY_PORT_FAILOVER_PROBE_DELAY` | `1000` ms | Delay before posting a failover probe. |
+| `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE` | `0` | Enable health probes for failure detection that does not depend on `NCCL_IB_TIMEOUT`/`NCCL_IB_RETRY_CNT`. See [Health probes](#health-probes). Requires the same OCCL-NET build on every rank. |
+| `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_INTERVAL_MS` | `500` | Probe interval per device and connection (50-60000). |
+| `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_TIMEOUT` | `14` | Transport timeout exponent of the health QPs (4.096 us x 2^value per try). |
+| `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_RETRY_CNT` | `3` | Transport retries of the health QPs. |
+| `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_FAILURES` | `3` | Consecutive failed probes that declare a path down; the same number of successes declares it up again. |
+| `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE_MAX_FAILOVERS_PER_MIN` | `3` | Health-triggered failovers per device per minute; above it, detection falls back to the transport timeout. |
 | `OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS` | unset (`-1`) | Minimum time between rejoin attempts of a failed QP, and the minimum time a port must be active again after a link flap before its QPs rejoin. Unset or `<= 0` keeps the historical behavior (the probe delay). See [Rejoin timing](#rejoin-timing). |
 | `OCI_FRM_ENABLE` | `1` | Enable OCCL-NET CIM/FRM congestion-aware steering. |
 | `FRM_SPREAD_EPS_US` | `4` | FRM latency-spread threshold in microseconds. |
@@ -341,6 +347,42 @@ export OCCL_NET_IB_RESILIENCY_REJOIN_DELAY_MS=30000
 
 Pick a value well above the failover detection time (set by `NCCL_IB_TIMEOUT`
 and `NCCL_IB_RETRY_CNT`). Unset the variable to roll back.
+
+### Health probes
+
+Failover is normally triggered only when a data QP reports a completion error,
+which happens after the RC transport retries are exhausted:
+4.096 us x 2^`NCCL_IB_TIMEOUT` x (`NCCL_IB_RETRY_CNT` + 1) per QP, in
+per-connection waves. At the default 20/7 a dead path is noticed only after
+about 1-3 minutes. Port-down events are not acted on by default.
+
+With `OCCL_NET_IB_RESILIENCY_HEALTH_PROBE=1`, each resiliency context also
+creates two small RC QPs per device with a short transport timeout:
+
+- a requester QP that reads 8 bytes from the peer;
+- a responder QP that serves the peer's reads.
+
+A background thread (`OCCL IbHealth`) probes every device of every
+connection every `..._INTERVAL_MS`. It declares a device's path down after
+`..._FAILURES` consecutive failed probes, or immediately on a local
+`IBV_EVENT_PORT_ERR`. The progress path then marks the device failed and moves
+its data QPs to the error state. Their in-flight requests are flushed into the
+regular failover and replay path, so detection takes about 1-2 s regardless of
+`NCCL_IB_TIMEOUT`. A failed QP rejoins (fails back) only after the probes see
+the path working again, so a black-holed path is not reused.
+
+Safeguards:
+
+- a single failed probe is not enough;
+- no forced failover when every device of the connection fails its probes
+  (congestion or a remote problem);
+- at most `..._MAX_FAILOVERS_PER_MIN` health-triggered failovers per device
+  per minute;
+- a path whose probes never succeeded is never declared down.
+
+Cost: 2 extra QPs and one 8-byte RDMA read per device, connection and
+interval. Both peers must run a build with health probes; a peer without
+them disables probing for that connection. Unset the variable to roll back.
 
 ## Documentation
 

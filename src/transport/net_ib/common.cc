@@ -316,8 +316,12 @@ void* ncclIbAsyncThreadMain(void* args) {
       __atomic_store_n(&dev->portActiveNs, clockNano(), __ATOMIC_RELAXED);
       WARN("NET/IB : %s:%d Got non-fatal async event: %s(%d)", dev->devName, dev->portNum, str, event.event_type);
       break;
-    case IBV_EVENT_PATH_MIG_ERR:
     case IBV_EVENT_PORT_ERR:
+      // Lets health probing fail over immediately on a local link-down.
+      __atomic_store_n(&dev->portErrNs, clockNano(), __ATOMIC_RELAXED);
+      WARN("NET/IB : %s:%d Got non-fatal async event: %s(%d)", dev->devName, dev->portNum, str, event.event_type);
+      break;
+    case IBV_EVENT_PATH_MIG_ERR:
     case IBV_EVENT_PATH_MIG:
     case IBV_EVENT_SQ_DRAINED:
     case IBV_EVENT_LID_CHANGE:
